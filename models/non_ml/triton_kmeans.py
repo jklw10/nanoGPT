@@ -5,6 +5,7 @@ import torch
 import triton
 import triton.language as tl
 
+import torch.nn.functional as F
 
 # =====================================================================
 # 1. Triton Kernels
@@ -407,14 +408,14 @@ def _engine_v11_core(
     dist2 = (idx.unsqueeze(0) - idx.unsqueeze(1)) ** 2
     sigma_bins = float(num_bins - 1) / 8.0
 
-    b_max = min(16, max(1, k // 2))
+    b_max = min(48, max(16, k // 6))
     schedule = []
     m_hi = 1
     while m_hi < k:
         b = min(m_hi, max(1, (2 * m_hi + 2) // 3), b_max, k - m_hi)
         schedule.append((m_hi, b, True))
         m_hi += b
-    b_tail = min(12, max(1, k // 4))
+    b_tail = min(32, max(12, k // 4))
     schedule.append((k, b_tail, True))
     schedule.append((k, b_tail, True))
     schedule.append((k, b_tail, False))
@@ -616,6 +617,333 @@ def _engine_v11_core(
 
     return C_buf
 
+def _robust_lloyd_polish(
+    X_work: torch.Tensor,
+    X_mat: torch.Tensor,
+    x_sub_sq: torch.Tensor,
+    C_curr: torch.Tensor,
+    robust_cap_q: float | None,
+    spherical: bool,
+    half_x: bool,
+) -> torch.Tensor:
+    sub_n, d = X_work.shape
+    k = C_curr.shape[0]
+    dev = X_work.device
+
+    if spherical:
+        C_curr = F.normalize(C_curr, p=2, dim=-1)
+        scores = (X_mat @ C_curr.half().T).float() if half_x else (X_work @ C_curr.T)
+        raw_sse = torch.clamp(2.0 - 2.0 * scores.max(dim=1).values, min=0.0)
+        max_score, assign = torch.max(scores, dim=1)
+        raw_sse = torch.clamp(2.0 - 2.0 * max_score, min=0.0)
+    else:
+        c_half = 0.5 * torch.linalg.vector_norm(C_curr, dim=1).square()
+        scores = (X_mat @ C_curr.half().T).float() - c_half if half_x else torch.addmm(-c_half, X_work, C_curr.T)
+        max_score, assign = torch.max(scores, dim=1)
+        raw_sse = torch.clamp(x_sub_sq - 2.0 * max_score, min=0.0)
+
+    if robust_cap_q is not None:
+        k_top = max(1, int(round((1.0 - robust_cap_q) * sub_n)))
+        cap = torch.topk(raw_sse, k_top, largest=True).values[-1:]
+        w_pt = torch.clamp(cap / torch.clamp(raw_sse, min=1e-6), max=1.0)
+    else:
+        w_pt = torch.ones(sub_n, device=dev, dtype=torch.float32)
+
+    order = torch.argsort(assign)
+    X_ord = X_mat[order].contiguous()
+    assign_ord = assign[order]
+    assign_i32 = assign_ord.to(torch.int32).contiguous()
+    w_ord = w_pt[order].contiguous()
+
+    counts = torch.zeros(k, device=dev, dtype=torch.int64).scatter_add_(
+        0, assign_ord, torch.ones(sub_n, device=dev, dtype=torch.int64)
+    )
+    w_sum = torch.zeros(k, device=dev, dtype=torch.float32).scatter_add_(0, assign_ord, w_ord)
+    M_raw = _triton_accum1(X_ord, assign_i32, w_ord, k) / w_sum.clamp(min=1e-6).unsqueeze(1)
+    C_out = torch.where((counts >= 1).unsqueeze(1), M_raw, C_curr)
+    if spherical:
+        C_out = F.normalize(C_out, p=2, dim=-1)
+    return C_out
+
+
+def _engine_reproject_core(
+    X_sub: torch.Tensor,
+    C_prev: torch.Tensor,
+    steps: int = 1,
+    polish: bool = True,
+    use_sse: bool = True,
+    valley_boost: float = 2.5,
+    rebal_valley_bonus: float = 1.25,
+    split_margin: float = 1.05,
+    robust_cap_q: float | None = 0.95,
+    bw_scale: float = 0.65,
+    spherical: bool = False,
+    half_x: bool = False,
+) -> torch.Tensor:
+    sub_n, d = X_sub.shape
+    k = C_prev.shape[0]
+    dev = X_sub.device
+
+    X_work = F.normalize(X_sub.float(), p=2, dim=-1) if spherical else X_sub.float()
+    X_mat = X_work.half() if half_x else X_work
+    x_sub_sq = (
+        torch.ones(sub_n, device=dev, dtype=torch.float32)
+        if spherical
+        else torch.linalg.vector_norm(X_work, dim=1).square()
+    )
+
+    C_curr = F.normalize(C_prev.float(), p=2, dim=-1) if spherical else C_prev.float().clone()
+    prev_V = torch.zeros((k, d), device=dev, dtype=torch.float32)
+
+    num_bins = 64
+    idx = torch.arange(num_bins, device=dev, dtype=torch.float32)
+    dist2 = (idx.unsqueeze(0) - idx.unsqueeze(1)) ** 2
+    sigma_bins = float(num_bins - 1) / 8.0
+
+    buf1 = torch.empty(sub_n, device=dev, dtype=torch.float32)
+    buf2 = torch.empty(sub_n, device=dev, dtype=torch.float32)
+    proj = torch.empty(sub_n, device=dev, dtype=torch.float32)
+    wl_pt = torch.empty(sub_n, device=dev, dtype=torch.float32)
+    wr_pt = torch.empty(sub_n, device=dev, dtype=torch.float32)
+    ones_n = torch.ones(sub_n, device=dev, dtype=torch.float32)
+    ones_i64 = torch.ones(sub_n, device=dev, dtype=torch.int64)
+    eye_k = torch.eye(k, device=dev, dtype=torch.bool)
+    ar_k = torch.arange(k, device=dev)
+
+    dot_block_n = 32 if sub_n <= 4096 else 64
+    dot_grid = (triton.cdiv(sub_n, dot_block_n),)
+    hist_grid = (triton.cdiv(sub_n, 256),)
+
+    for _ in range(steps):
+        if spherical:
+            C_curr = F.normalize(C_curr, p=2, dim=-1)
+            scores = (X_mat @ C_curr.half().T).float() if half_x else (X_work @ C_curr.T)
+            max_score, assign = torch.max(scores, dim=1)
+            raw_sse = torch.clamp(2.0 - 2.0 * max_score, min=0.0)
+        else:
+            c_half = 0.5 * torch.linalg.vector_norm(C_curr, dim=1).square()
+            scores = (X_mat @ C_curr.half().T).float() - c_half if half_x else torch.addmm(-c_half, X_work, C_curr.T)
+            max_score, assign = torch.max(scores, dim=1)
+            raw_sse = torch.clamp(x_sub_sq - 2.0 * max_score, min=0.0)
+
+        if robust_cap_q is not None:
+            k_top = max(1, int(round((1.0 - robust_cap_q) * sub_n)))
+            cap = torch.topk(raw_sse, k_top, largest=True).values[-1:]
+            w_pt = torch.clamp(cap / torch.clamp(raw_sse, min=1e-6), max=1.0)
+        else:
+            w_pt = ones_n
+
+        order = torch.argsort(assign)
+        X_ord = X_mat[order].contiguous()
+        assign_ord = assign[order]
+        assign_i32 = assign_ord.to(torch.int32).contiguous()
+        w_ord = w_pt[order].contiguous()
+        is_B_ord = ((order & 1) == 1).float().contiguous()
+
+        counts = torch.zeros(k, device=dev, dtype=torch.int64).scatter_add_(0, assign_ord, ones_i64)
+        ends = torch.cumsum(counts, dim=0)
+        starts_i32 = (ends - counts).to(torch.int32).contiguous()
+        ends_i32 = ends.to(torch.int32).contiguous()
+        total_cnt = counts.float()
+        has_pts = counts >= 1
+
+        z_k = torch.zeros(k, device=dev, dtype=torch.float32)
+        w_sum = z_k.scatter_add(0, assign_ord, w_ord)
+        w_sum_safe = w_sum.clamp(min=1e-6)
+
+        M_raw = _triton_accum1(X_ord, assign_i32, w_ord, k) / w_sum_safe.unsqueeze(1)
+        M = torch.where(has_pts.unsqueeze(1), M_raw, C_curr)
+        if spherical:
+            M = F.normalize(M, p=2, dim=-1)
+
+        # 1. Dual-Axis Initialization
+        V1 = torch.randn(k, d, device=dev, dtype=torch.float32)
+        V1 = V1 - (V1 * prev_V).sum(dim=1, keepdim=True) * prev_V
+        V1 = (V1 / (V1.norm(dim=1, keepdim=True) + 1e-9)).contiguous()
+
+        V2 = torch.randn(k, d, device=dev, dtype=torch.float32)
+        V2 = V2 - (V2 * V1).sum(dim=1, keepdim=True) * V1
+        V2 = (V2 / (V2.norm(dim=1, keepdim=True) + 1e-9)).contiguous()
+
+        # 2. Deflated Dual Power Iteration
+        for _ in range(3):
+            mv1 = (M * V1).sum(dim=1).contiguous()
+            mv2 = (M * V2).sum(dim=1).contiguous()
+            _k_dot2_weighted[dot_grid](
+                X_ord, assign_i32, V1, V2, mv1, mv2, w_ord, buf1, buf2,
+                sub_n, d, X_ord.stride(0), X_ord.stride(1), V1.stride(0), V1.stride(1),
+                APPLY_W=True, BLOCK_N=dot_block_n, BLOCK_D=128,
+            )
+            raw_V1, raw_V2 = _triton_accum2(X_ord, assign_i32, buf1, buf2, k)
+            s1 = z_k.scatter_add(0, assign_ord, buf1)
+            s2 = z_k.scatter_add(0, assign_ord, buf2)
+
+            V1 = raw_V1 - s1.unsqueeze(1) * M
+            V1 = (V1 / (V1.norm(dim=1, keepdim=True) + 1e-9)).contiguous()
+
+            V2 = raw_V2 - s2.unsqueeze(1) * M
+            V2 = V2 - (V2 * V1).sum(dim=1, keepdim=True) * V1
+            V2 = (V2 / (V2.norm(dim=1, keepdim=True) + 1e-9)).contiguous()
+
+        # 3. 2D Mode Tracking
+        mv1 = (M * V1).sum(dim=1).contiguous()
+        mv2 = (M * V2).sum(dim=1).contiguous()
+        _k_dot2_weighted[dot_grid](
+            X_ord, assign_i32, V1, V2, mv1, mv2, w_ord, buf1, buf2,
+            sub_n, d, X_ord.stride(0), X_ord.stride(1), V1.stride(0), V1.stride(1),
+            APPLY_W=False, BLOCK_N=dot_block_n, BLOCK_D=128,
+        )
+        del_1 = torch.empty(k, device=dev, dtype=torch.float32)
+        del_2 = torch.empty(k, device=dev, dtype=torch.float32)
+        _k_2d_mode_all[(k,)](
+            buf1, buf2, w_ord, starts_i32, ends_i32, w_sum_safe, del_1, del_2,
+            BLOCK_N=256,
+        )
+        norm_del = torch.sqrt(del_1 * del_1 + del_2 * del_2).clamp(min=1e-9)
+        V_star = (del_1 / norm_del).unsqueeze(1) * V1 + (del_2 / norm_del).unsqueeze(1) * V2
+        V_star = (V_star / (V_star.norm(dim=1, keepdim=True) + 1e-9)).contiguous()
+
+        # 4. Split-Half KDE Valley Consensus
+        _k_dot1[dot_grid](
+            X_ord, assign_i32, V_star, proj,
+            sub_n, d, X_ord.stride(0), X_ord.stride(1), V_star.stride(0), V_star.stride(1),
+            BLOCK_N=dot_block_n, BLOCK_D=128,
+        )
+        dot_mu_v = (M * V_star).sum(dim=1).contiguous()
+        lo_v = torch.empty(k, device=dev, dtype=torch.float32)
+        span = torch.empty(k, device=dev, dtype=torch.float32)
+        _k_var_and_bounds[(k,)](
+            proj, w_ord, starts_i32, ends_i32, dot_mu_v, w_sum_safe, lo_v, span,
+            BLOCK_N=256,
+        )
+
+        raw_A = torch.zeros((k, num_bins), device=dev, dtype=torch.float32)
+        raw_B = torch.zeros((k, num_bins), device=dev, dtype=torch.float32)
+        _k_split_hist[hist_grid](
+            proj, w_ord, assign_i32, is_B_ord, lo_v, span, raw_A, raw_B,
+            sub_n, NUM_BINS=num_bins, BLOCK_N=256,
+        )
+        raw_ab = torch.stack([raw_A, raw_B], dim=2)
+
+        h_bins = bw_scale * sigma_bins * (0.5 * total_cnt).clamp(min=2.0).pow(-0.2)
+        h2 = torch.clamp(h_bins * h_bins, min=0.05).view(k, 1, 1)
+        K_kernel = torch.exp(-0.5 * dist2.unsqueeze(0) / h2)
+        K_kernel = K_kernel / K_kernel.sum(dim=1, keepdim=True).clamp(min=1e-6)
+        dens_ab = torch.bmm(K_kernel, raw_ab)
+        dens_A, dens_B = dens_ab[:, :, 0], dens_ab[:, :, 1]
+
+        lp_A = torch.cummax(dens_A, dim=1).values
+        rp_A = torch.cummax(dens_A.flip(1), dim=1).values.flip(1)
+        lp_B = torch.cummax(dens_B, dim=1).values
+        rp_B = torch.cummax(dens_B.flip(1), dim=1).values.flip(1)
+
+        val_persist = torch.minimum(
+            torch.clamp(torch.minimum(lp_A, rp_A) - dens_A, min=0.0),
+            torch.clamp(torch.minimum(lp_B, rp_B) - dens_B, min=0.0),
+        )
+        dens_mean = 0.5 * (dens_A + dens_B)
+        cdf = torch.cumsum(dens_mean, dim=1) / dens_mean.sum(dim=1, keepdim=True).clamp(min=1e-6)
+        v_max, v_idx = torch.max(val_persist * (4.0 * cdf * (1.0 - cdf)), dim=1)
+
+        df_A = dens_A[:, 1:] - dens_A[:, :-1]
+        df_B = dens_B[:, 1:] - dens_B[:, :-1]
+        agree = (df_A * df_B).sum(dim=1) / ((df_A.norm(dim=1) * df_B.norm(dim=1)) + 1e-8)
+
+        min_dens_max = torch.minimum(dens_A, dens_B).max(dim=1).values
+        has_valley = (v_max > 0.03 * min_dens_max) & (agree > 0.35)
+        v_cand = lo_v + (v_idx.float() / (num_bins - 1)) * span
+        thresh = torch.where(has_valley, v_cand, dot_mu_v).contiguous()
+
+        cnt_left = torch.empty(k, device=dev, dtype=torch.float32)
+        wl = torch.empty(k, device=dev, dtype=torch.float32)
+        wr = torch.empty(k, device=dev, dtype=torch.float32)
+        _k_split_weights_per_cluster[(k,)](
+            proj, w_ord, starts_i32, ends_i32, thresh, dot_mu_v, total_cnt, w_sum_safe,
+            wl_pt, wr_pt, cnt_left, wl, wr,
+            BLOCK_N=256,
+        )
+        cnt_right = total_cnt - cnt_left
+
+        sum_left, sum_right = _triton_accum2(X_ord, assign_i32, wl_pt, wr_pt, k)
+        C_left = sum_left / wl.clamp(min=1e-6).unsqueeze(1)
+        C_right = sum_right / wr.clamp(min=1e-6).unsqueeze(1)
+        if spherical:
+            C_left = F.normalize(C_left, p=2, dim=-1)
+            C_right = F.normalize(C_right, p=2, dim=-1)
+        valid = has_pts & (cnt_left >= 1.0) & (cnt_right >= 1.0)
+
+        # 5. Zero-Sync Ward Merge-and-Split Gate
+        delta_sse = (wl * wr / (wl + wr).clamp(min=1e-6)) * torch.linalg.vector_norm(C_left - C_right, dim=1).square()
+        delta_sse = torch.where(valid, delta_sse, torch.zeros_like(delta_sse))
+
+        if use_sse:
+            ranking_score = delta_sse * torch.where(has_valley, valley_boost, 1.0)
+        else:
+            valley_rel_depth = torch.where(has_valley, v_max / min_dens_max.clamp(min=1e-6), torch.zeros_like(v_max))
+            ranking_score = torch.where(valid, valley_rel_depth, torch.zeros_like(valley_rel_depth))
+            fallback = torch.where(valid, total_cnt, torch.zeros_like(total_cnt))
+            ranking_score = torch.where(ranking_score.max() > 0, ranking_score, fallback)
+
+        i_split = torch.argmax(ranking_score).view(1)
+
+        m_sq = (M * M).sum(dim=1)
+        d2_mm = (m_sq.unsqueeze(1) + m_sq.unsqueeze(0) - 2.0 * (M @ M.T)).clamp(min=0.0)
+        w_prod = (w_sum.unsqueeze(1) * w_sum.unsqueeze(0)) / (w_sum.unsqueeze(1) + w_sum.unsqueeze(0)).clamp(min=1e-6)
+        mask_split = (ar_k == i_split)
+        ward_mat = (w_prod * d2_mm).masked_fill(eye_k | mask_split.unsqueeze(0), 1e30)
+        pair_costs, partners = ward_mat.min(dim=1)
+        pair_costs = pair_costs.masked_fill(mask_split, 1e30)
+
+        j_victim = torch.argmin(pair_costs).view(1)
+        j_partner = partners.gather(0, j_victim)
+
+        wv = w_sum.gather(0, j_victim).view(1, 1)
+        wp = w_sum.gather(0, j_partner).view(1, 1)
+        idx_split = i_split.view(1, 1).expand(1, d)
+        idx_victim = j_victim.view(1, 1).expand(1, d)
+        idx_partner = j_partner.view(1, 1).expand(1, d)
+
+        cur_partner = M.gather(0, idx_partner)
+        cur_victim = M.gather(0, idx_victim)
+        cur_split = M.gather(0, idx_split)
+
+        C_merged = (wp * cur_partner + wv * cur_victim) / (wp + wv).clamp(min=1e-6)
+        if spherical:
+            C_merged = F.normalize(C_merged, p=2, dim=-1)
+
+        is_dead = counts.gather(0, j_victim) < 1
+        ds_split = delta_sse.gather(0, i_split)
+        hv_split = has_valley.gather(0, i_split)
+        pc_victim = pair_costs.gather(0, j_victim)
+        val_split = valid.gather(0, i_split)
+
+        eff_gain = ds_split * torch.where(hv_split, rebal_valley_bonus, 1.0)
+        do_rebal = (
+            val_split
+            & (ds_split > 0.0)
+            & (is_dead | (eff_gain > pc_victim * split_margin))
+            & (j_victim != i_split)
+            & (j_partner != i_split)
+        )
+        do_merge = do_rebal & (~is_dead) & (wp.view(1) > 0.0)
+
+        cand_left = C_left.gather(0, idx_split)
+        cand_right = C_right.gather(0, idx_split)
+        cand_v = V_star.gather(0, idx_split)
+
+        C_curr = M.scatter(0, idx_partner, torch.where(do_merge.view(1, 1), C_merged, cur_partner))
+        C_curr = C_curr.scatter(0, idx_split, torch.where(do_rebal.view(1, 1), cand_left, cur_split))
+        C_curr = C_curr.scatter(0, idx_victim, torch.where(do_rebal.view(1, 1), cand_right, cur_victim))
+
+        prev_V = prev_V.scatter(0, idx_split, torch.where(do_rebal.view(1, 1), cand_v, prev_V.gather(0, idx_split)))
+        prev_V = prev_V.scatter(0, idx_victim, torch.where(do_rebal.view(1, 1), cand_v, prev_V.gather(0, idx_victim)))
+
+    if polish:
+        C_curr = _robust_lloyd_polish(
+            X_work, X_mat, x_sub_sq, C_curr,
+            robust_cap_q=robust_cap_q, spherical=spherical, half_x=half_x,
+        )
+    return C_curr
 
 # =====================================================================
 # 3. CUDA Graph Cache & Public API
@@ -674,6 +1002,71 @@ def _get_or_capture_graph(
     _GRAPH_CACHE[key] = entry
     return entry
 
+@dataclass
+class _ReprojGraphEntry:
+    graph: torch.cuda.CUDAGraph
+    static_x: torch.Tensor
+    static_c_in: torch.Tensor
+    static_c_out: torch.Tensor
+
+
+_REPROJ_GRAPH_CACHE: dict[tuple, _ReprojGraphEntry] = {}
+
+
+def _get_or_capture_reproj_graph(
+    k: int,
+    d: int,
+    sub_n: int,
+    steps: int,
+    polish: bool,
+    use_sse: bool,
+    valley_boost: float,
+    rebal_valley_bonus: float,
+    split_margin: float,
+    robust_cap_q: float | None,
+    bw_scale: float,
+    spherical: bool,
+    half_x: bool,
+    dev: torch.device,
+) -> _ReprojGraphEntry:
+    dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    key = (
+        k, d, sub_n, steps, polish, use_sse, valley_boost, rebal_valley_bonus,
+        split_margin, robust_cap_q, bw_scale, spherical, half_x, dev_idx,
+    )
+    entry = _REPROJ_GRAPH_CACHE.get(key)
+    if entry is not None:
+        return entry
+
+    in_dtype = torch.float16 if half_x else torch.float32
+    static_x = torch.randn(sub_n, d, device=dev, dtype=in_dtype)
+    static_c_in = torch.randn(k, d, device=dev, dtype=torch.float32)
+
+    s = torch.cuda.Stream(device=dev)
+    s.wait_stream(torch.cuda.current_stream(device=dev))
+    with torch.cuda.stream(s):
+        for _ in range(3):
+            _ = _engine_reproject_core(
+                static_x, static_c_in, steps=steps, polish=polish, use_sse=use_sse,
+                valley_boost=valley_boost, rebal_valley_bonus=rebal_valley_bonus,
+                split_margin=split_margin, robust_cap_q=robust_cap_q,
+                bw_scale=bw_scale, spherical=spherical, half_x=half_x,
+            )
+        s.synchronize()
+
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g, stream=s):
+            static_c_out = _engine_reproject_core(
+                static_x, static_c_in, steps=steps, polish=polish, use_sse=use_sse,
+                valley_boost=valley_boost, rebal_valley_bonus=rebal_valley_bonus,
+                split_margin=split_margin, robust_cap_q=robust_cap_q,
+                bw_scale=bw_scale, spherical=spherical, half_x=half_x,
+            )
+    torch.cuda.current_stream(device=dev).wait_stream(s)
+
+    entry = _ReprojGraphEntry(graph=g, static_x=static_x, static_c_in=static_c_in, static_c_out=static_c_out)
+    _REPROJ_GRAPH_CACHE[key] = entry
+    return entry
 
 def warmup_graphs(
     specs: list[tuple[int, int]],
@@ -729,6 +1122,104 @@ def run_engine_v11_triton(
 
     entry.graph.replay()
     return entry.static_out.clone()
+
+
+
+@torch.no_grad()
+def triton_reproject_engine_step(
+    X: torch.Tensor,
+    C_prev: torch.Tensor,
+    sub_n: int = 16384,
+    steps: int = 1,
+    polish: bool = True,
+    use_sse: bool = True,
+    valley_boost: float = 2.5,
+    rebal_valley_bonus: float = 1.25,
+    split_margin: float = 1.05,
+    robust_cap_q: float | None = 0.95,
+    bw_scale: float = 0.65,
+    spherical: bool = False,
+    half_x: bool = False,
+    use_graph: bool = True,
+) -> torch.Tensor:
+    n, d = X.shape
+    k = C_prev.shape[0]
+    dev = X.device
+
+    if n > sub_n:
+        X_sub_f = X[torch.randint(0, n, (sub_n,), device=dev)]
+    else:
+        sub_n = n
+        X_sub_f = X[torch.randperm(n, device=dev)]
+    X_sub_f = torch.nan_to_num(X_sub_f.float(), nan=0.0, posinf=1e4, neginf=-1e4)
+    C_in = torch.nan_to_num(C_prev.float(), nan=0.0, posinf=1e4, neginf=-1e4)
+
+    if not use_graph:
+        X_sub = X_sub_f.half() if half_x else X_sub_f
+        out = _engine_reproject_core(
+            X_sub, C_in, steps=steps, polish=polish, use_sse=use_sse,
+            valley_boost=valley_boost, rebal_valley_bonus=rebal_valley_bonus,
+            split_margin=split_margin, robust_cap_q=robust_cap_q,
+            bw_scale=bw_scale, spherical=spherical, half_x=half_x,
+        )
+        return out.to(X.dtype)
+
+    entry = _get_or_capture_reproj_graph(
+        k=k, d=d, sub_n=sub_n, steps=steps, polish=polish, use_sse=use_sse,
+        valley_boost=valley_boost, rebal_valley_bonus=rebal_valley_bonus,
+        split_margin=split_margin, robust_cap_q=robust_cap_q,
+        bw_scale=bw_scale, spherical=spherical, half_x=half_x, dev=dev,
+    )
+    entry.static_x.copy_(X_sub_f.half() if half_x else X_sub_f)
+    entry.static_c_in.copy_(C_in)
+    entry.graph.replay()
+    return entry.static_c_out.clone().to(X.dtype)
+
+
+@torch.no_grad()
+def triton_reproject_lloyd_step(
+    X: torch.Tensor,
+    C_prev: torch.Tensor,
+    sub_n: int = 16384,
+    spherical: bool = False,
+) -> torch.Tensor:
+    n, d = X.shape
+    k = C_prev.shape[0]
+    dev = X.device
+
+    if n > sub_n:
+        X_sub = X[torch.randint(0, n, (sub_n,), device=dev)].float()
+    else:
+        X_sub = X.float()
+        sub_n = n
+
+    if spherical:
+        X_sub = F.normalize(X_sub, p=2, dim=-1)
+        C_curr = F.normalize(C_prev.float(), p=2, dim=-1)
+        scores = X_sub @ C_curr.T
+    else:
+        C_curr = C_prev.float()
+        c_half = 0.5 * (C_curr * C_curr).sum(dim=1)
+        scores = torch.addmm(-c_half, X_sub, C_curr.T)
+
+    assign = torch.argmax(scores, dim=1)
+    order = torch.argsort(assign)
+    X_ord = X_sub[order].contiguous()
+    assign_ord = assign[order].to(torch.int32).contiguous()
+
+    counts = torch.zeros(k, device=dev, dtype=torch.float32).scatter_add_(
+        0, assign[order], torch.ones(sub_n, device=dev, dtype=torch.float32)
+    )
+    ones_ord = torch.ones(sub_n, device=dev, dtype=torch.float32)
+
+    new_sums = _triton_accum1(X_ord, assign_ord, ones_ord, k)
+    valid = counts > 1e-5
+    new_C = new_sums / torch.clamp(counts.unsqueeze(1), min=1e-5)
+
+    updated_C = torch.where(valid.unsqueeze(1), new_C, C_curr)
+    if spherical:
+        updated_C = F.normalize(updated_C, p=2, dim=-1)
+    return updated_C.to(X.dtype)
 
 
 # =====================================================================

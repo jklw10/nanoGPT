@@ -248,9 +248,8 @@ class Leaderboard:
         nw = self.name_width
         parts = [f"{'Rank':<4}", f"{'Arm':<{nw}}"] + [f"{h:<{max(w, len(h))}}" for h, _, w, _ in self.columns]
         header = " | ".join(parts)
-        bar = "=" * len(header)
 
-        print(f"\n{bar}\n{self.title.center(len(header))}\n{bar}\n{header}\n{'-' * len(header)}")
+        print(f"\n\n{self.title.center(len(header))}\n\n{header}\n{'-' * len(header)}")
         for idx, row in enumerate(ranked, 1):
             cells = [f"#{idx:<3}", f"{row['name'][:nw]:<{nw}}"]
             m = row["metrics"]
@@ -266,7 +265,7 @@ class Leaderboard:
                         s_val = str(val)
                 cells.append(f"{s_val:<{col_w}}")
             print(" | ".join(cells))
-        print(bar + "\n")
+        
         return ranked
 
 

@@ -699,6 +699,7 @@ def run_engine_v11_nosync(
         prev_V = prev_V.scatter(0, free_ids.unsqueeze(1).expand(-1, d), torch.where(ok_2d, V_pick, prev_V[free_ids]))
 
     return C_buf
+
 # =====================================================================
 # 5. Diverse Task Generators
 # =====================================================================

@@ -1,4 +1,5 @@
 
+import glob
 import math
 import os
 import pickle
@@ -11,6 +12,7 @@ import torch
 import torch.nn as nn
 from torch.nn import functional as F
 
+import ast
 #surely a file with this name hasn't been done before.
 
 #everything here is probably a candidate to be made into a kernel.
@@ -1620,8 +1622,8 @@ def quaternionize(x):
     x_normalized = x4d / x_norm             
     return x_normalized
 
-def rms_norm(x, dim=-1):
-    return x * torch.rsqrt(x.pow(2).mean(dim=dim, keepdim=True) + 1e-8)
+def rms_norm(x, dim=-1, eps=1e-8):
+    return x * torch.rsqrt(x.pow(2).mean(dim=dim, keepdim=True) + eps)
 
 def perplexity(logits, dim = -1):
     probs = F.softmax(logits, dim=dim).mean(dim=0)
@@ -2155,3 +2157,305 @@ def get_cifar100_loaders(
     num_classes = 100
 
     return train_loader, test_loader, in_dim, num_classes
+
+
+def make_circulant_matrix(dim: int, center_offset=1.0, sigma_val=0.5, device="cuda", dtype=torch.float32):
+    k_sz = min(31, dim if dim % 2 == 1 else dim - 1)
+    if k_sz < 3:
+        return torch.eye(dim, device=device, dtype=dtype)
+    half_k = k_sz // 2
+    t = torch.arange(-half_k, half_k + 1, device=device, dtype=dtype)
+    kernel = torch.exp(-0.5 * (t * max(sigma_val * math.pi, 1e-4)) ** 2) * torch.cos(center_offset * math.pi * t)
+    kernel = (kernel / (torch.norm(kernel, p=2) + 1e-8)).view(1, 1, k_sz)
+    eye = torch.eye(dim, device=device, dtype=dtype).unsqueeze(1)
+    return F.conv1d(F.pad(eye, (half_k, half_k), mode='circular'), kernel).squeeze(1)
+
+def rbf_spatial_affinity_2d(sigmas: torch.Tensor, device="cuda"):
+    r = torch.arange(8, device=device).unsqueeze(1).expand(8, 8).reshape(64)
+    c = torch.arange(8, device=device).unsqueeze(0).expand(8, 8).reshape(64)
+    coords = torch.stack([r, c], dim=-1).float()
+    dist = torch.cdist(coords, coords, p=2).unsqueeze(0)
+    affinity = torch.exp(-dist / sigmas.view(-1, 1, 1).clamp(min=1e-3))
+    return affinity.masked_fill(torch.eye(64, device=device, dtype=torch.bool).unsqueeze(0), 0.0)
+
+def fourier_spatial_basis_2d(dim=64, device="cuda"):
+    r = torch.arange(8, device=device).float() - 3.5
+    c = torch.arange(8, device=device).float() - 3.5
+    grid_r, grid_c = torch.meshgrid(r, c, indexing='ij')
+    coords = torch.stack([grid_r.flatten(), grid_c.flatten()], dim=-1)
+    features = [
+        coords[:, 0:1] / 3.5, coords[:, 1:2] / 3.5,
+        coords.norm(p=2, dim=-1, keepdim=True) / 4.95,
+        coords.abs() / 3.5,
+        (coords[:, 0:1] + coords[:, 1:2]) / 7.0,
+        (coords[:, 0:1] - coords[:, 1:2]) / 7.0,
+    ]
+    for freq in [1.0, 2.0, 3.0]:
+        features.append(torch.cos(coords * math.pi * freq / 4.0))
+        features.append(torch.sin(coords * math.pi * freq / 4.0))
+    harmonics = torch.cat(features, dim=-1)
+    g = torch.Generator(device=device).manual_seed(42)
+    proj = torch.randn(harmonics.shape[1], dim, generator=g, device=device)
+    return F.normalize(torch.matmul(harmonics, proj), p=2, dim=0)
+
+def project_to_sphere_tangent(G, W, dim=-2):
+    dot_prod = (G * W).sum(dim=dim, keepdim=True)
+    w_norm_sq = (W * W).sum(dim=dim, keepdim=True) + 1e-8
+    return G - (dot_prod / w_norm_sq) * W
+
+def pad_replicated_batch(t: torch.Tensor, dim: int, pb: int, pad_n: int, k_rep: int = 1) -> torch.Tensor:
+    """Pads a tensor along a batch dimension that has `k_rep` interleaved copies, preserving replica ordering."""
+    if pad_n <= 0:
+        return t
+    if k_rep == 1:
+        ex_shape = [pad_n if i == dim else -1 for i in range(t.dim())]
+        return torch.cat([t, t.narrow(dim, 0, 1).expand(*ex_shape)], dim=dim)
+    shape = list(t.shape)
+    t_r = t.view(*(shape[:dim] + [k_rep, pb] + shape[dim + 1:]))
+    p_dim = dim + 1
+    ex_shape = [pad_n if i == p_dim else -1 for i in range(t_r.dim())]
+    t_p = torch.cat([t_r, t_r.narrow(p_dim, 0, 1).expand(*ex_shape)], dim=p_dim)
+    return t_p.reshape(*(shape[:dim] + [k_rep * (pb + pad_n)] + shape[dim + 1:]))
+
+def unpad_replicated_batch(t: torch.Tensor, dim: int, pb: int, pb_pad: int, k_rep: int = 1) -> torch.Tensor:
+    """Inverse of pad_replicated_batch: strips off padded slots along the interleaved replica dimension."""
+    if pb_pad == pb:
+        return t
+    if k_rep == 1:
+        return t.narrow(dim, 0, pb)
+    shape = list(t.shape)
+    t_r = t.view(*(shape[:dim] + [k_rep, pb_pad] + shape[dim + 1:]))
+    return t_r.narrow(dim + 1, 0, pb).reshape(*(shape[:dim] + [k_rep * pb] + shape[dim + 1:]))
+
+def masked_inplace_copy(dst_tensors: list[torch.Tensor], src_tensors: list[torch.Tensor], mask: torch.Tensor):
+    """Conditionally copies elements from src_tensors into dst_tensors in-place along batch dim 1."""
+    m3 = mask.view(1, -1, 1)
+    m2 = mask.view(1, -1)
+    for dst, src in zip(dst_tensors, src_tensors):
+        if dst.dim() == 3:
+            dst.copy_(torch.where(m3, src, dst))
+        else:
+            dst.copy_(torch.where(m2, src, dst))
+
+
+def unwrap_model(model: nn.Module) -> nn.Module:
+    return model._orig_mod if hasattr(model, "_orig_mod") else model
+
+
+def clean_state_dict(
+    state_dict: dict,
+    unwanted_prefixes: tuple[str, ...] = ("_orig_mod.",),
+) -> dict:
+    cleaned = {}
+    for k, v in state_dict.items():
+        for prefix in unwanted_prefixes:
+            if k.startswith(prefix):
+                k = k[len(prefix):]
+        cleaned[k] = v
+    return cleaned
+
+
+
+def load_model_checkpoint(
+    ckpt_path: str,
+    device: str | torch.device = "cpu",
+    extra_prefixes: tuple[str, ...] = (),
+) -> tuple[dict, dict, dict]:
+    """
+    Loads a checkpoint in either nanoGPT format ('model', 'model_args')
+    or legacy format ('model_state_dict', 'config').
+    Returns: (full_ckpt, cleaned_state_dict, model_args)
+    """
+    ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
+    raw_state = ckpt.get("model", ckpt.get("model_state_dict"))
+    if raw_state is None:
+        raise KeyError(f"Checkpoint '{ckpt_path}' missing 'model' / 'model_state_dict'.")
+    state_dict = clean_state_dict(raw_state, ("_orig_mod.", *extra_prefixes))
+    model_args = ckpt.get("model_args") or ckpt.get("config") or {}
+    return ckpt, state_dict, model_args
+
+
+def make_row_bytes_keys(*arrays, dtype=np.int8) -> list[bytes]:
+    """Generic byte-key generator for batched tensor/ndarray row deduplication."""
+    cols = []
+    batch_size = None
+    for arr in arrays:
+        if isinstance(arr, torch.Tensor):
+            np_arr = arr.detach().cpu().numpy()
+        else:
+            np_arr = np.asarray(arr)
+        if batch_size is None:
+            batch_size = np_arr.shape[0]
+        cols.append(np_arr.reshape(batch_size, -1).astype(dtype, copy=False))
+    packed = np.concatenate(cols, axis=1)
+    return [packed[i].tobytes() for i in range(batch_size)]
+
+
+class HyperParamBank(nn.Module):
+    def __init__(self, hp_specs, num_hps: int, seed: int = 2026, device="cuda"):
+        super().__init__()
+        self.num_hps = num_hps
+        self.names = [s[0] for s in hp_specs]
+        g = torch.Generator(device=device).manual_seed(seed)
+        for name, lo, hi, mode, default in hp_specs:
+            u = torch.rand(num_hps, generator=g, device=device)
+            if mode == "int":
+                vals = torch.randint(int(lo), int(hi) + 1, (num_hps,), generator=g, device=device, dtype=torch.long)
+                vals[0] = int(default)
+            elif mode == "log":
+                vals = torch.exp(math.log(lo) + u * (math.log(hi) - math.log(lo)))
+                vals[0] = float(default)
+            else:
+                vals = lo + u * (hi - lo)
+                vals[0] = float(default)
+            self.register_buffer(name, vals)
+
+    def get_dict(self, hp_idx: int):
+        return {
+            n: (int(v) if isinstance(v, int) else round(float(v), 5))
+            for n in self.names
+            for v in [getattr(self, n)[hp_idx].item()]
+        }
+
+    def format_short(self, hp_idx: int, keys: tuple[str, ...]):
+        return " ".join(f"{k}={getattr(self, k)[hp_idx].item():.4g}" for k in keys)
+
+
+
+
+def midranks(x: np.ndarray) -> np.ndarray:
+    """Compute 1-based average ranks with exact tie-handling."""
+    n = len(x)
+    order = np.argsort(x, kind="mergesort")
+    ranks = np.empty(n, dtype=np.float64)
+    sx = x[order]
+    i = 0
+    while i < n:
+        j = i + 1
+        while j < n and sx[j] == sx[i]:
+            j += 1
+        avg_rank = 0.5 * ((i + 1) + j)
+        ranks[order[i:j]] = avg_rank
+        i = j
+    return ranks
+
+
+def spearman_rank_corr(x: np.ndarray, y: np.ndarray) -> float:
+    """Compute Spearman's rank correlation coefficient between two 1D arrays."""
+    mask = np.isfinite(x) & np.isfinite(y)
+    if mask.sum() < 3:
+        return 0.0
+    rx = midranks(x[mask])
+    ry = midranks(y[mask])
+    rx -= rx.mean()
+    ry -= ry.mean()
+    denom = np.sqrt((rx * rx).sum() * (ry * ry).sum())
+    return float((rx * ry).sum() / denom) if denom > 1e-12 else 0.0
+
+
+def rank_biserial_effect(vals: np.ndarray, group1_mask: np.ndarray, group2_mask: np.ndarray) -> float:
+    """
+    Compute Mann-Whitney U rank-biserial correlation in [-1, +1].
+    +1: every element in group1 > every element in group2.
+    """
+    w = vals[group1_mask]
+    a = vals[group2_mask]
+    n1, n0 = len(w), len(a)
+    if n1 == 0 or n0 == 0:
+        return 0.0
+    r = midranks(np.concatenate([w, a]))
+    u1 = r[:n1].sum() - n1 * (n1 + 1) * 0.5
+    return float((2.0 * u1) / (n1 * n0) - 1.0)
+
+
+def safe_eval_mask(expr: str, env: dict) -> np.ndarray:
+    """Safely evaluate boolean filter expressions over (G,) numpy metric/HP arrays via AST."""
+    tree = ast.parse(expr, mode="eval")
+
+    def _eval(node):
+        if isinstance(node, ast.Expression):
+            return _eval(node.body)
+        if isinstance(node, ast.Constant):
+            return node.value
+        if isinstance(node, ast.Name):
+            if node.id not in env:
+                raise KeyError(f"Unknown variable '{node.id}'. Available: {sorted(env.keys())}")
+            return env[node.id]
+        if isinstance(node, ast.UnaryOp):
+            v = _eval(node.operand)
+            if isinstance(node.op, ast.Not):
+                return ~np.asarray(v, dtype=bool)
+            if isinstance(node.op, ast.USub):
+                return -v
+            if isinstance(node.op, ast.UAdd):
+                return +v
+        if isinstance(node, ast.BoolOp):
+            vals = [np.asarray(_eval(v), dtype=bool) for v in node.values]
+            out = vals[0]
+            fn = np.logical_and if isinstance(node.op, ast.And) else np.logical_or
+            for v in vals[1:]:
+                out = fn(out, v)
+            return out
+        if isinstance(node, ast.BinOp):
+            l, r = _eval(node.left), _eval(node.right)
+            ops = {
+                ast.BitAnd: np.logical_and,
+                ast.BitOr: np.logical_or,
+                ast.Add: np.add,
+                ast.Sub: np.subtract,
+                ast.Mult: np.multiply,
+                ast.Div: np.divide,
+            }
+            if type(node.op) in ops:
+                return ops[type(node.op)](l, r)
+        if isinstance(node, ast.Compare):
+            left = _eval(node.left)
+            res = None
+            cmp_ops = {
+                ast.Lt: np.less,
+                ast.LtE: np.less_equal,
+                ast.Gt: np.greater,
+                ast.GtE: np.greater_equal,
+                ast.Eq: np.equal,
+                ast.NotEq: np.not_equal,
+            }
+            for op, comp in zip(node.ops, node.comparators):
+                right = _eval(comp)
+                cur = cmp_ops[type(op)](left, right)
+                res = cur if res is None else np.logical_and(res, cur)
+                left = right
+            return res
+        raise ValueError(f"Unsupported syntax in expression: {ast.dump(node)}")
+
+    return np.asarray(_eval(tree), dtype=bool)
+
+def crust_normalize(w: torch.Tensor, max_norm, min_ratio: float = 0.0, dim: int = -2, eps: float = 1e-8) -> torch.Tensor:
+    """Projects tensor slices to crust: min_ratio * max_norm <= ||w||_2 <= max_norm."""
+    norm = torch.linalg.vector_norm(w, ord=2, dim=dim, keepdim=True)
+    min_norm = max_norm * min_ratio
+    scale = torch.clamp(norm, min=min_norm, max=max_norm) / norm.clamp(min=eps)
+    return w * scale
+
+def input_supressed_noise(s_traj: torch.Tensor, scale: float = 1.0) -> torch.Tensor:
+    return torch.randn_like(s_traj) / (scale + s_traj.abs().sum(dim=(0, 2), keepdim=True))
+
+
+def dust_symmetric_grad(loss_pos: torch.Tensor, loss_neg: torch.Tensor,
+                        sigma: torch.Tensor, xi: torch.Tensor, spike_guard: float = 10.0) -> torch.Tensor:
+    grad = ((loss_pos - loss_neg) / (2.0 * sigma)) * xi
+    return torch.clamp(grad, -spike_guard, spike_guard)
+
+
+
+def ball_normalize(w: torch.Tensor, max_norm, dim: int = -2, eps: float = 1e-8) -> torch.Tensor:
+    return crust_normalize(w, max_norm, min_ratio=0.0, dim=dim, eps=eps)
+
+
+def rms_norm_delta(delta: torch.Tensor, floor: float = 1e-3, dim=(-2, -1)) -> torch.Tensor:
+    return delta / (torch.sqrt(delta.square().mean(dim=dim, keepdim=True)) + floor)
+
+def somatic_hunger_switch(s_traj: torch.Tensor) -> torch.Tensor:
+    return torch.randn_like(s_traj) / (1.0 + s_traj.abs().sum(dim=(0, 2), keepdim=True))
+
+def weight_decay_shrink(lr: torch.Tensor, wd: float = 0.1, max_shrink: float = 0.01) -> torch.Tensor:
+    return 1.0 - (lr * wd).clamp(max=max_shrink)

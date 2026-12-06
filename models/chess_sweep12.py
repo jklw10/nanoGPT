@@ -1,0 +1,1159 @@
+# =====================================================================
+# chess_sweep12.py
+# Anchor (ActDrop + DropGrad) vs. Composable Regularizers & Natural Gradients:
+#   - Anchor: ActDrop(0.05) + DropGrad Bern(0.05) (Sweep 11 Champion)
+#   - New Methods: ANNA (Attn Manifold), UFO (MLP Bottleneck), PerpGrad, Krein-Adam
+# =====================================================================
+
+import argparse
+import math
+import os
+import shutil
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from models.chess_bot import (
+    DialecticPattChessBot,
+    FastStockfishEvalPool,
+    GuardrailedTorchChess,
+    ModernPattAttentionLayer,
+    evaluate_model_elo,
+)
+from parts.sweep import (
+    Leaderboard,
+    ThroughputMeter,
+    cleanup_compiled,
+    compile_and_warmup,
+    cosine_warmup_scheduler,
+    cudagraph_step,
+    seed_everything,
+    select_arms,
+    setup_torch,
+    split_decay_params,
+)
+
+try:
+    from optimizers.kreinadam import UnifiedKreinEntropicOptimizer
+    HAS_KREIN = True
+except ImportError:
+    HAS_KREIN = False
+
+
+# =====================================================================
+# 1. AUXILIARY REGULARIZERS: PerpGrad, UFO, ANNA
+# =====================================================================
+
+@torch.no_grad()
+def apply_perp_grad(model: nn.Module, eps: float = 1e-12) -> None:
+    """Strip radial gradient components to keep trajectory on the spherical manifold."""
+    params = [p for p in model.parameters() if p.grad is not None and p.ndim >= 2]
+    if not params:
+        return
+    dot = torch.zeros((), device=params[0].device, dtype=torch.float32)
+    norm_sq = torch.zeros_like(dot)
+    for p in params:
+        dot += (p.grad.float() * p.data.float()).sum()
+        norm_sq += (p.data.float() * p.data.float()).sum()
+    scale = dot / (norm_sq + eps)
+    for p in params:
+        p.grad.sub_(p.data, alpha=scale)
+
+def zscore_columns(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+    mean = x.mean(dim=0, keepdim=True)
+    std = x.std(dim=0, unbiased=False, keepdim=True)
+    return (x - mean) / (std + eps)
+
+class IntercomponentUFO(nn.Module):
+    """Intercomponent Autoencoder Bottleneck across Transformer / PATT layers."""
+    def __init__(self, rep_dim: int, n_layers: int, hidden_dim: int = 64, bottleneck_dim: int = 8):
+        super().__init__()
+        self.encoder = nn.Sequential(
+            nn.Linear(rep_dim + n_layers, hidden_dim),
+            nn.ReLU(),
+            nn.Linear(hidden_dim, bottleneck_dim),
+        )
+        self.decoder = nn.Sequential(
+            nn.Linear(bottleneck_dim, hidden_dim),
+            nn.ReLU(),
+            nn.Linear(hidden_dim, rep_dim),
+        )
+        self.register_buffer("layer_eye", torch.eye(n_layers), persistent=False)
+
+    def forward(self, r_norm: torch.Tensor, layer_idx: int) -> torch.Tensor:
+        meta = self.layer_eye[layer_idx].unsqueeze(0).expand(r_norm.shape[0], -1)
+        z = self.encoder(torch.cat([meta, r_norm], dim=-1))
+        return self.decoder(z)
+
+    def forward_detached(self, r_norm: torch.Tensor, layer_idx: int) -> torch.Tensor:
+        """Pure tensor-op forward using detached UFO weights for CUDA-graph compatibility."""
+        meta = self.layer_eye[layer_idx].unsqueeze(0).expand(r_norm.shape[0], -1)
+        h = torch.cat([meta, r_norm], dim=-1)
+        h = F.relu(F.linear(h, self.encoder[0].weight.detach(), self.encoder[0].bias.detach()))
+        z = F.linear(h, self.encoder[2].weight.detach(), self.encoder[2].bias.detach())
+        h = F.relu(F.linear(z, self.decoder[0].weight.detach(), self.decoder[0].bias.detach()))
+        return F.linear(h, self.decoder[2].weight.detach(), self.decoder[2].bias.detach())
+
+
+def ufo_aux_loss(reps: list[torch.Tensor], ufo: IntercomponentUFO) -> torch.Tensor:
+    """Compute autoencoder reconstruction penalty with detached UFO params."""
+    losses = []
+    for l_idx, h in enumerate(reps):
+        r = zscore_columns(h.float())
+        pred = ufo.forward_detached(r, l_idx)
+        losses.append(F.mse_loss(pred, r))
+    return torch.stack(losses).mean()
+
+
+def ufo_selective_step(
+    reps: list[torch.Tensor],
+    ufo: IntercomponentUFO,
+    ufo_opt: torch.optim.Optimizer,
+    selectivity: float = 1.0,
+) -> None:
+    layer_losses = []
+    for l_idx, h in enumerate(reps):
+        r = zscore_columns(h.detach().float())
+        n_sel = max(1, int(round(selectivity * r.shape[0])))
+        per_sample_mse = ((ufo(r, l_idx) - r) ** 2).mean(dim=-1)
+        if n_sel < r.shape[0]:
+            _, best_idx = torch.topk(per_sample_mse, k=n_sel, largest=False)
+            layer_losses.append(per_sample_mse[best_idx].mean())
+        else:
+            layer_losses.append(per_sample_mse.mean())
+
+    ufo_opt.zero_grad(set_to_none=True)
+    torch.stack(layer_losses).mean().backward()
+    ufo_opt.step()
+
+
+def anna_loss(reps: list[torch.Tensor], k_first: int = 32, k_last: int = 4, eps: float = 1e-6) -> torch.Tensor:
+    """Attention graph manifold Dirichlet penalty."""
+    L = len(reps)
+    losses = []
+    for l_idx, h in enumerate(reps):
+        z = zscore_columns(h.float(), eps=eps)
+        z_hat = F.normalize(z, p=2, dim=-1, eps=eps)
+        k_l = k_first if L == 1 else int(round(k_first * (k_last / k_first) ** (l_idx / (L - 1))))
+        k_l = min(max(1, k_l), z_hat.shape[0] - 1)
+        with torch.no_grad():
+            sim = z_hat @ z_hat.T
+            sim.fill_diagonal_(-float("inf"))
+            _, nn_idx = torch.topk(sim, k=k_l, dim=-1)
+        diff = z_hat.unsqueeze(1) - z_hat[nn_idx]
+        losses.append((diff * diff).sum(dim=-1).mean())
+    return torch.stack(losses).mean()
+
+
+# =====================================================================
+# 2. LAYER UPGRADES (Dropout, DropGrad, ANNA, UFO Hooks)
+# =====================================================================
+class ModernPattAttentionLayerAugmented(ModernPattAttentionLayer):
+    """ModernPattAttentionLayer supporting Dropout, ANNA edge capturing, and UFO pooling."""
+
+    def __init__(
+        self,
+        dim: int = 128,
+        num_patt_tokens: int = 256,
+        num_heads: int = 8,
+        dropout: float = 0.0,
+        use_anna: bool = False,
+        use_ufo: bool = False,
+    ):
+        super().__init__(dim=dim, num_patt_tokens=num_patt_tokens, num_heads=num_heads)
+        self.dropout_p = float(dropout)
+        self.resid_drop = nn.Dropout(self.dropout_p)
+        self.use_anna = use_anna
+        self.use_ufo = use_ufo
+
+    def _attn(self, h: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
+        B, N, D = h.shape
+        q = self.patt_q(h).view(B, N, self.num_heads, self.head_dim).transpose(1, 2)
+        k = self.patt_k(h).view(B, N, self.num_heads, self.head_dim).transpose(1, 2)
+        v = self.proj_v(h).view(B, N, self.num_heads, self.head_dim).transpose(1, 2)
+        q, k = self.q_norm(q), self.k_norm(k)
+
+        if not self.use_anna:
+            ctx = F.scaled_dot_product_attention(
+                q, k, v, dropout_p=(self.dropout_p if self.training else 0.0)
+            )
+            attn_act = None
+        else:
+            scores = (q @ k.transpose(-2, -1)) / math.sqrt(self.head_dim)
+            attn = F.softmax(scores, dim=-1)
+            ctx = F.dropout(attn, p=self.dropout_p, training=self.training) @ v
+            # Token attention reception distribution across heads
+            attn_act = attn.mean(dim=2).reshape(B, -1)
+
+        ctx = ctx.transpose(1, 2).reshape(B, N, D)
+        return self.proj_o(ctx), attn_act
+
+    def forward_with_acts(
+        self, x: torch.Tensor, depth_token: torch.Tensor = None
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+        h = (x + depth_token) if depth_token is not None else x
+        attn_out, attn_act = self._attn(h)
+        x = self.norm1(x + self.resid_drop(attn_out))
+
+        mlp_out = self.mlp(x)
+        mlp_act = mlp_out.mean(dim=1) if self.use_ufo else None
+        x = self.norm2(x + self.resid_drop(mlp_out))
+        return x, mlp_act, attn_act
+
+    def forward(self, x: torch.Tensor, depth_token: torch.Tensor = None) -> torch.Tensor:
+        x, _, _ = self.forward_with_acts(x, depth_token=depth_token)
+        return x
+
+def get_model_layers(model: DialecticPattChessBot) -> list[nn.Module]:
+    if model.untie_rollout:
+        return list(model.rollout_layers)
+    return [model.thesis_engine, model.antithesis_engine]
+
+
+def upgrade_model_layers(model: DialecticPattChessBot, dropout: float, use_anna: bool, use_ufo: bool, device: torch.device):
+    cpu_rng = torch.get_rng_state()
+    cuda_rng = torch.cuda.get_rng_state(device) if device.type == "cuda" else None
+    try:
+        def _upgrade_layer(layer: ModernPattAttentionLayer) -> ModernPattAttentionLayerAugmented:
+            upgraded = ModernPattAttentionLayerAugmented(
+                dim=model.dim,
+                num_patt_tokens=layer.patt_q.key_tokens.shape[0],
+                num_heads=layer.num_heads,
+                dropout=dropout,
+                use_anna=use_anna,
+                use_ufo=use_ufo,
+            ).to(device)
+            upgraded.load_state_dict(layer.state_dict())
+            return upgraded
+
+        if model.untie_rollout:
+            model.rollout_layers = nn.ModuleList([_upgrade_layer(l) for l in model.rollout_layers])
+        else:
+            model.thesis_engine = _upgrade_layer(model.thesis_engine)
+            model.antithesis_engine = _upgrade_layer(model.antithesis_engine)
+    finally:
+        torch.set_rng_state(cpu_rng)
+        if cuda_rng is not None:
+            torch.cuda.set_rng_state(cuda_rng, device)
+
+
+def build_grad_drop_params(model: nn.Module):
+    return [p for p in model.parameters() if p.requires_grad and p.ndim >= 2]
+
+
+@torch.no_grad()
+def apply_grad_dropout(params, mode: str, p_drop: float):
+    if not mode or mode == "none" or p_drop <= 0.0:
+        return
+    if p_drop >= 1.0:
+        raise ValueError(f"grad_drop_p must be in [0, 1), got {p_drop}")
+
+    if mode == "bernoulli":
+        keep_prob = 1.0 - p_drop
+        inv_keep = 1.0 / keep_prob
+        for param in params:
+            g = param.grad
+            if g is not None:
+                mask = torch.empty_like(g).bernoulli_(keep_prob)
+                g.mul_(mask).mul_(inv_keep)
+    elif mode == "gaussian":
+        std = math.sqrt(p_drop / (1.0 - p_drop))
+        for param in params:
+            g = param.grad
+            if g is not None:
+                noise = torch.empty_like(g).normal_(mean=1.0, std=std)
+                g.mul_(noise)
+    else:
+        raise ValueError(f"Unknown grad_drop_mode: {mode!r}")
+
+class DialecticPattTrainingEngine(nn.Module):
+    """Unified engine to compute CE + UFO + ANNA inside a single compiled graph."""
+
+    def __init__(
+        self,
+        bot: DialecticPattChessBot,
+        ufo: IntercomponentUFO | None = None,
+        use_ufo: bool = False,
+        ufo_lambda: float = 0.05,
+        use_anna: bool = False,
+        anna_lambda: float = 0.05,
+        label_smoothing: float = 0.0,
+    ):
+        super().__init__()
+        self.bot = bot
+        self.ufo = ufo
+        self.use_ufo = use_ufo
+        self.ufo_lambda = ufo_lambda
+        self.use_anna = use_anna
+        self.anna_lambda = anna_lambda
+        self.label_smoothing = label_smoothing
+
+    def _bot_forward_with_acts(
+        self,
+        boards: torch.Tensor,
+        is_white: torch.Tensor,
+        castling_rights: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, list[torch.Tensor], list[torch.Tensor]]:
+        bot = self.bot
+        B = boards.shape[0]
+        flat = boards.view(B, 64).long().clamp(0, 12)
+        turn_idx = torch.where(is_white, 0, 1).long()
+
+        pos_embed = bot.rank_embed(bot.sq_ranks) + bot.file_embed(bot.sq_files)
+        tokens = bot.piece_embed(flat) + pos_embed.unsqueeze(0) + bot.turn_embed(turn_idx).unsqueeze(1)
+
+        if castling_rights is not None:
+            tokens = tokens + bot.castling_proj(castling_rights.float()).unsqueeze(1)
+
+        mlp_acts: list[torch.Tensor] = []
+        attn_acts: list[torch.Tensor] = []
+
+        x = tokens
+        for ply in range(bot.rollout_steps):
+            depth_token = bot.ply_embed(bot.ply_indices[ply]).view(1, 1, bot.dim)
+            engine = bot.rollout_layers[ply] if bot.untie_rollout else (
+                bot.thesis_engine if (ply % 2 == 0) else bot.antithesis_engine
+            )
+            x, mlp_act, attn_act = engine.forward_with_acts(x, depth_token=depth_token)
+            if mlp_act is not None:
+                mlp_acts.append(mlp_act)
+            if attn_act is not None:
+                attn_acts.append(attn_act)
+
+        x = bot.final_norm(x)
+        q_fr = bot.proj_from(x)
+        k_to = bot.proj_to(x)
+        pairwise = torch.bmm(q_fr, k_to.transpose(1, 2)) * (1.0 / math.sqrt(bot.head_dim))
+
+        if bot.use_linear_biases:
+            pairwise = pairwise + bot.bias_from(x) + bot.bias_to(x).transpose(1, 2)
+        if bot.use_geo_offset_bias:
+            geo_bias = bot.geo_table.view(-1)[bot.offset_indices]
+            pairwise = pairwise + geo_bias.unsqueeze(0)
+
+        return pairwise.view(B, 4096), mlp_acts, attn_acts
+
+    def forward(self, b: torch.Tensor, w: torch.Tensor, y: torch.Tensor, castling_rights: torch.Tensor | None = None):
+        logits, mlp_acts, attn_acts = self._bot_forward_with_acts(b, w, castling_rights=castling_rights)
+        loss = F.cross_entropy(logits, y, label_smoothing=self.label_smoothing)
+
+        with torch.no_grad():
+            batch_correct = (logits.detach().argmax(dim=-1) == y).sum()
+
+        if self.use_ufo and self.ufo is not None and mlp_acts:
+            loss = loss + self.ufo_lambda * ufo_aux_loss(mlp_acts, self.ufo)
+
+        if self.use_anna and attn_acts:
+            loss = loss + self.anna_lambda * anna_loss(attn_acts)
+
+        # Clone so detached_reps never aliases tensors saved for backward in cudagraph_trees
+        detached_reps = [h.detach().clone() for h in mlp_acts] if (self.use_ufo and self.ufo is not None) else []
+        return loss, batch_correct, detached_reps
+
+# =====================================================================
+# 3. VALIDATION HELPERS
+# =====================================================================
+@torch.no_grad()
+def compute_val_illegal_masks(val_data, device):
+    boards = val_data["boards"]
+    is_white = val_data["is_white"]
+    targets = val_data["targets"]
+    castling = val_data.get("castling_rights", None)
+
+    N = targets.shape[0]
+    chunk = min(8192, N)
+    env = GuardrailedTorchChess(chunk, device=device)
+    store_dev = device if (device.type == "cuda" and N <= 100_000) else torch.device("cpu")
+    illegal = torch.empty((N, 4096), dtype=torch.bool, device=store_dev)
+
+    for start in range(0, N, chunk):
+        end = min(start + chunk, N)
+        m = end - start
+        env.boards[:m] = boards[start:end]
+        env.players[:m] = torch.where(is_white[start:end], 0, 1).to(torch.int8)
+        env.castling_rights[:m] = castling[start:end] if castling is not None else False
+        env.en_passant_sq[:m] = -1
+
+        lm = env.compute_legal_masks()[:m]
+        chunk_illegal = lm <= -1e8
+        chunk_illegal[torch.arange(m, device=device), targets[start:end]] = False
+        illegal[start:end] = chunk_illegal.to(store_dev)
+
+    return illegal
+
+
+@torch.no_grad()
+def evaluate_validation(model, val_data, batch_size, amp_dtype, device):
+    model.eval()
+    boards = val_data["boards"]
+    is_white = val_data["is_white"]
+    targets = val_data["targets"]
+    castling = val_data.get("castling_rights", None)
+    illegal_masks = val_data["illegal_masks"]
+
+    N = targets.shape[0]
+    unmasked_loss_sum, masked_loss_sum = 0.0, 0.0
+    unmasked_correct, masked_correct = 0, 0
+
+    for start in range(0, N, batch_size):
+        end = min(start + batch_size, N)
+        vb, vw, vy = boards[start:end], is_white[start:end], targets[start:end]
+        vc = castling[start:end] if castling is not None else None
+        vill = illegal_masks[start:end].to(device, non_blocking=True)
+
+        with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=(amp_dtype != torch.float32)):
+            logits = model(vb, vw, castling_rights=vc)
+
+        logits_f = logits.float()
+        unmasked_loss_sum += F.cross_entropy(logits_f, vy, reduction="sum").item()
+        unmasked_correct += int((logits_f.argmax(dim=-1) == vy).sum().item())
+
+        masked_logits = logits_f.masked_fill(vill, -1e9)
+        masked_loss_sum += F.cross_entropy(masked_logits, vy, reduction="sum").item()
+        masked_correct += int((masked_logits.argmax(dim=-1) == vy).sum().item())
+
+    return {
+        "val_loss": unmasked_loss_sum / max(1, N),
+        "val_top1": 100.0 * unmasked_correct / max(1, N),
+        "val_mloss": masked_loss_sum / max(1, N),
+        "val_mtop1": 100.0 * masked_correct / max(1, N),
+    }
+
+
+# =====================================================================
+# 4. TRAINING & EVALUATION PER ARM
+# =====================================================================
+def train_and_eval_arm(
+    arm_cfg,
+    dataset,
+    sf_pool: FastStockfishEvalPool,
+    val_dataset=None,
+    eval_best_val=False,
+    warm_start_ckpt="",
+    compile_mode="reduce-overhead",
+    epochs=15,
+    default_batch=2048,
+    elos=(1350, 1600),
+    eval_temps=(0.0, 0.7),
+    games_per_elo=500,
+    max_plies=400,
+    amp_dtype=torch.bfloat16,
+    device=torch.device("cuda"),
+):
+    dim = arm_cfg.get("dim", 128)
+    num_tokens = arm_cfg.get("num_tokens", 256)
+    rollout_steps = arm_cfg.get("rollout_steps", 6)
+    num_heads = arm_cfg.get("num_heads", 8)
+    head_dim = arm_cfg.get("head_dim", 32)
+    untie_rollout = arm_cfg.get("untie_rollout", True)
+    use_linear_biases = arm_cfg.get("use_linear_biases", False)
+    use_geo_offset_bias = arm_cfg.get("use_geo_offset_bias", True)
+
+    # Feature knobs
+    dropout = arm_cfg.get("dropout", 0.0)
+    grad_drop_mode = arm_cfg.get("grad_drop_mode", "none")
+    grad_drop_p = arm_cfg.get("grad_drop_p", 0.0)
+    use_perp_grad = arm_cfg.get("use_perp_grad", False)
+    use_ufo = arm_cfg.get("use_ufo", False)
+    ufo_lambda = arm_cfg.get("ufo_lambda", 0.05)
+    use_anna = arm_cfg.get("use_anna", False)
+    anna_lambda = arm_cfg.get("anna_lambda", 0.05)
+    optimizer_engine = arm_cfg.get("optimizer_engine", "adamw")
+
+    lr = arm_cfg.get("lr", 1.0e-3)
+    wd = arm_cfg.get("weight_decay", 1e-4)
+    batch_size = arm_cfg.get("batch_size", default_batch)
+    warmup_frac = arm_cfg.get("warmup_frac", 0.04)
+    min_lr_ratio = arm_cfg.get("min_lr_ratio", 0.10)
+    label_smoothing = arm_cfg.get("label_smoothing", 0.0)
+
+    model = DialecticPattChessBot(
+        dim=dim,
+        num_patt_tokens=num_tokens,
+        rollout_steps=rollout_steps,
+        num_heads=num_heads,
+        head_dim=head_dim,
+        untie_rollout=untie_rollout,
+        use_linear_biases=use_linear_biases,
+        use_geo_offset_bias=use_geo_offset_bias,
+    ).to(device)
+
+    # Upgrade layers with dropout, ANNA hooks, and UFO pooling
+    upgrade_model_layers(model, dropout=dropout, use_anna=use_anna, use_ufo=use_ufo, device=device)
+
+    # Warm start
+    has_warm_ckpt = bool(warm_start_ckpt and os.path.exists(warm_start_ckpt))
+    if has_warm_ckpt:
+        ckpt = torch.load(warm_start_ckpt, map_location=device, weights_only=False)
+        raw_state = ckpt["model_state_dict"]
+        state = {
+            (k[len("policy_head."):] if k.startswith("policy_head.") else k): v
+            for k, v in raw_state.items()
+        }
+        model_sd = model.state_dict()
+        compatible = {k: v for k, v in state.items() if k in model_sd and v.shape == model_sd[k].shape}
+        model.load_state_dict(compatible, strict=False)
+        print(f"   [Warm-Start] Loaded {len(compatible)}/{len(model_sd)} matching tensors from {warm_start_ckpt}")
+    else:
+        print("   [Warm-Start] Training from scratch")
+
+    # Optimizer engine selection
+    param_groups = split_decay_params(model, lr=lr, weight_decay=wd)
+    if optimizer_engine == "krein_adam":
+        if not HAS_KREIN:
+            raise ImportError("UnifiedKreinEntropicOptimizer requested but could not be imported from optimizers.kreinadam")
+        optimizer = UnifiedKreinEntropicOptimizer(
+            param_groups,
+            lr=lr,
+            beta1=0.9,
+            beta2=0.999,
+            beta_cov=arm_cfg.get("krein_beta_cov", 0.1),
+            alpha=0.5,
+            steps_ns=arm_cfg.get("krein_steps_ns", 2),
+            gamma=arm_cfg.get("krein_gamma", 1e-4),
+            weight_decay=wd,
+            use_adam=True,
+            use_kron=False,
+            use_krein_space=True,
+            use_grms=True,
+        )
+    else:
+        optimizer = torch.optim.AdamW(param_groups, fused=(device.type == "cuda"))
+
+    # UFO bottleneck autoencoder
+    ufo, ufo_opt = None, None
+    if use_ufo:
+        n_layers = len(get_model_layers(model))
+        ufo = IntercomponentUFO(rep_dim=dim, n_layers=n_layers, hidden_dim=64, bottleneck_dim=8).to(device)
+        ufo_opt = torch.optim.Adam(ufo.parameters(), lr=1e-3, fused=(device.type == "cuda"))
+
+    training_engine = DialecticPattTrainingEngine(
+        bot=model,
+        ufo=ufo,
+        use_ufo=use_ufo,
+        ufo_lambda=ufo_lambda,
+        use_anna=use_anna,
+        anna_lambda=anna_lambda,
+        label_smoothing=label_smoothing,
+    )
+
+    grad_drop_params = build_grad_drop_params(model) if grad_drop_mode != "none" else []
+
+    boards = dataset["boards"]
+    is_white = dataset["is_white"]
+    targets = dataset["targets"]
+    castling = dataset.get("castling_rights", None)
+
+    raw_dataset_size = targets.shape[0]
+    effective_size = raw_dataset_size - (raw_dataset_size % batch_size)
+    steps_per_epoch = effective_size // batch_size
+    total_steps = steps_per_epoch * epochs
+    total_positions = effective_size * epochs
+
+    scheduler = cosine_warmup_scheduler(optimizer, total_steps, warmup_frac=warmup_frac, min_lr_ratio=min_lr_ratio)
+    param_count = sum(p.numel() for p in model.parameters() if p.requires_grad)
+
+    opt_str = f"KreinAdam" if optimizer_engine == "krein_adam" else "AdamW"
+    perp_str = "PerpGrad(On)" if use_perp_grad else "PerpGrad(Off)"
+    ufo_str = f"UFO(λ={ufo_lambda:.2f})" if use_ufo else "UFO(Off)"
+    anna_str = f"ANNA(λ={anna_lambda:.2f})" if use_anna else "ANNA(Off)"
+    drop_str = f"ActDrop({dropout:.2f})" if dropout > 0.0 else "ActDrop(Off)"
+    gdrop_str = f"DropGrad({grad_drop_mode}, {grad_drop_p:.2f})" if grad_drop_mode != "none" else "DropGrad(Off)"
+
+    print(
+        f"   [Config] Opt: {opt_str} | {drop_str} | {gdrop_str} | {perp_str} | {ufo_str} | {anna_str} | "
+        f"Params: {param_count:,} | Peak LR: {lr:.1e} | Compile: {compile_mode}"
+    )
+
+    wb, ww, wy = boards[:batch_size], is_white[:batch_size], targets[:batch_size]
+    wc = castling[:batch_size] if castling is not None else None
+
+    def warmup_step(engine_m):
+        cudagraph_step()
+        optimizer.zero_grad(set_to_none=True)
+        w_b, w_w, w_y = wb.clone(), ww.clone(), wy.clone()
+        w_c = wc.clone() if wc is not None else None
+        with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=(amp_dtype != torch.float32)):
+            w_loss, w_correct, w_reps = engine_m(w_b, w_w, w_y, castling_rights=w_c)
+        w_loss.backward()
+        del w_loss, w_correct, w_reps
+
+    print(f"   [Warmup] Compiling training engine ({compile_mode})...", end="", flush=True)
+    compiled_engine = compile_and_warmup(
+        training_engine,
+        warmup_step,
+        mode=compile_mode,
+        warmup_iters=2,
+        optimizer=optimizer,
+        restore_state=True,
+        clear_opt_state=False,
+        device=str(device),
+    )
+    print(" Ready.")
+
+    meter = ThroughputMeter(total_positions)
+    last_epoch_loss, last_epoch_correct, last_epoch_samples = 0.0, 0, 0
+    global_step = 0
+
+    best_val_mloss = float("inf")
+    best_val_epoch = 0
+    best_val_metrics, best_val_state, last_val_metrics = None, None, None
+
+    compiled_engine.train()
+    for epoch in range(1, epochs + 1):
+        perm = torch.randperm(effective_size, device=device)
+        is_last_epoch = epoch == epochs
+        last_batch_loss = 0.0
+
+        for i in range(0, effective_size, batch_size):
+            global_step += 1
+            idx = perm[i : i + batch_size]
+            b, w, y = boards[idx], is_white[idx], targets[idx]
+            c = castling[idx] if castling is not None else None
+
+            cudagraph_step()
+            optimizer.zero_grad(set_to_none=True)
+            with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=(amp_dtype != torch.float32)):
+                loss, batch_correct, detached_reps = compiled_engine(b, w, y, castling_rights=c)
+
+            loss.backward()
+
+            if grad_drop_mode != "none":
+                apply_grad_dropout(grad_drop_params, mode=grad_drop_mode, p_drop=grad_drop_p)
+
+            if use_perp_grad:
+                apply_perp_grad(model)
+
+            nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+            optimizer.step()
+            scheduler.step()
+
+            if use_ufo and detached_reps and ufo is not None:
+                ufo_selective_step(detached_reps, ufo, ufo_opt, selectivity=1.0)
+
+            meter.update(batch_size)
+
+            if is_last_epoch:
+                loss_val = float(loss.item())
+                last_batch_loss = loss_val
+                last_epoch_loss += loss_val * batch_size
+                last_epoch_correct += int(batch_correct.item())
+                last_epoch_samples += batch_size
+            elif i + batch_size >= effective_size:
+                last_batch_loss = float(loss.item())
+
+            del loss, batch_correct, detached_reps
+
+        rate, elapsed_str, eta_str = meter.stats()
+        curr_lr = optimizer.param_groups[0]["lr"]
+
+        val_str = ""
+        if val_dataset is not None:
+            vm = evaluate_validation(model, val_dataset, batch_size, amp_dtype, device)
+            compiled_engine.train()
+            last_val_metrics = vm
+            is_best = vm["val_mloss"] < best_val_mloss
+            if is_best:
+                best_val_mloss = vm["val_mloss"]
+                best_val_epoch = epoch
+                best_val_metrics = dict(vm)
+                best_val_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+            star = "*" if is_best else ""
+            val_str = f" | ValLoss: {vm['val_loss']:.4f} | ValM: {vm['val_mloss']:.4f} ({vm['val_mtop1']:4.1f}%){star}"
+
+        print(
+            f"     Epoch [{epoch:02d}/{epochs:02d}] Step [{global_step:04d}/{total_steps:04d}] | "
+            f"Loss: {last_batch_loss:.4f} | LR: {curr_lr:.2e}{val_str} | Speed: {rate:7.0f} pos/s | "
+            f"Elapsed: {elapsed_str} | ETA: {eta_str}"
+        )
+
+    train_rate, total_elapsed_str, _ = meter.stats()
+    final_loss = last_epoch_loss / max(1, last_epoch_samples)
+    final_top1 = (last_epoch_correct / max(1, last_epoch_samples)) * 100.0
+
+    print(
+        f"   [Arm Trained] {total_positions:,} pos in {total_elapsed_str} ({train_rate:7.0f} pos/s) | "
+        f"Train Top-1: {final_top1:4.1f}% | Train Loss: {final_loss:.4f}"
+    )
+
+    if val_dataset is not None and best_val_metrics is not None:
+        print(
+            f"   [Val Summary] Final (Ep {epochs:02d}): Loss {last_val_metrics['val_loss']:.4f} / "
+            f"MLoss {last_val_metrics['val_mloss']:.4f} / MTop1 {last_val_metrics['val_mtop1']:4.1f}% | "
+            f"Best (Ep {best_val_epoch:02d}): Loss {best_val_metrics['val_loss']:.4f} / "
+            f"MLoss {best_val_metrics['val_mloss']:.4f} / MTop1 {best_val_metrics['val_mtop1']:4.1f}%"
+        )
+        if eval_best_val and best_val_state is not None:
+            model.load_state_dict({k: v.to(device) for k, v in best_val_state.items()})
+            print(f"   [Eval Select] Loaded best validation checkpoint (Epoch {best_val_epoch:02d}) for gauntlet.")
+
+    print(
+        f"   [Gauntlet] Running parallel SF pool ({sf_pool.num_workers} workers, "
+        f"{games_per_elo} games/temp/elo, max_plies={max_plies})..."
+    )
+
+    orig_select = model.select_action
+    elo_data = {}
+
+    for temp in eval_temps:
+        print(f"     -> Evaluating [T={temp:.1f}] ({'Deterministic Greedy' if temp == 0.0 else 'Stochastic Sampling'})...")
+
+        def make_eval_wrapper(t_val):
+            def eval_select_wrapper(boards, is_white, legal_mask, castling_rights=None, temperature=0.0):
+                return orig_select(boards, is_white, legal_mask, castling_rights=castling_rights, temperature=t_val)
+            return eval_select_wrapper
+
+        model.select_action = make_eval_wrapper(temp)
+        elo_data[temp] = {}
+
+        for elo in elos:
+            res_elo = evaluate_model_elo(
+                model,
+                sf_pool,
+                elo=elo,
+                games=games_per_elo,
+                max_plies=max_plies,
+                device=device,
+            )
+            elo_data[temp][elo] = res_elo
+            print(f"        Elo {elo:<4d} | Score: {res_elo['score_str']:<16} | Mat: {res_elo['mat_str']}")
+
+    model.select_action = orig_select
+    cleanup_compiled()
+
+    out_metrics = {
+        "loss": final_loss,
+        "top1": final_top1,
+        "throughput": train_rate,
+        "params": param_count,
+        "elo": elo_data,
+        "model": model,
+        "cfg": arm_cfg,
+        "best_val_epoch": best_val_epoch,
+        "best_val_state": best_val_state,
+        "best_val_metrics": best_val_metrics,
+        "last_val_metrics": last_val_metrics,
+    }
+    if last_val_metrics is not None:
+        reported_vm = best_val_metrics if (eval_best_val and best_val_metrics is not None) else last_val_metrics
+        out_metrics["val_loss"] = reported_vm["val_loss"]
+        out_metrics["val_mloss"] = reported_vm["val_mloss"]
+        out_metrics["val_mtop1"] = reported_vm["val_mtop1"]
+
+    return out_metrics
+
+
+# =====================================================================
+# 5. MAIN SWEEP RUNNER
+# =====================================================================
+def main():
+    cpu_cores = os.cpu_count() or 8
+    default_workers = max(2, min(cpu_cores - 2, 16))
+
+    parser = argparse.ArgumentParser(description="Anchor vs Composable Regularizers & Natural Gradients Sweep")
+    parser.add_argument("--dataset", type=str, default="data/chess/sf_dagger_3m.pt", help="Path to SF dataset")
+    parser.add_argument("--val_data", type=str, default="data/chess/sf_dagger_3m_val_30k.pt", help="Optional held-out validation dataset path")
+    parser.add_argument("--eval_best_val", action="store_true", help="Run SF gauntlet on best-val checkpoint instead of final epoch")
+    parser.add_argument("--resume", type=str, default="", help="Pretrained bot checkpoint")
+    parser.add_argument("--epochs", type=int, default=15, help="Epochs per arm")
+    parser.add_argument("--batch", type=int, default=2048, help="Batch size")
+    parser.add_argument("--lr", type=float, default=1.0e-3, help="Peak learning rate")
+    parser.add_argument("--compile_mode", type=str, default="reduce-overhead", choices=["reduce-overhead", "max-autotune", "default"], help="torch.compile mode")
+    parser.add_argument("--games_per_elo", type=int, default=250, help="Eval games per Elo and Temperature")
+    parser.add_argument("--max_plies", type=int, default=200, help="Max plies per eval game")
+    parser.add_argument("--eval_workers", type=int, default=default_workers, help="Parallel SF workers")
+    parser.add_argument("--eval_temps", type=float, nargs="+", default=[0.0, 0.7], help="Evaluation temperatures")
+    parser.add_argument("--only", type=str, nargs="+", default=None, help="Run only matching arms")
+    parser.add_argument("--skip", type=str, nargs="+", default=None, help="Skip matching arms")
+    parser.add_argument("--champion_out", type=str, default="out/dialectic_patt_bot_sweep12_champion.pt", help="Champion output path")
+    parser.add_argument("--seed", type=int, default=1337, help="Random seed")
+    args = parser.parse_args()
+
+    device, amp_dtype = setup_torch()
+    if device.type == "cuda":
+        torch.set_float32_matmul_precision("high")
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        torch.backends.cudnn.benchmark = True
+
+    seed_everything(args.seed)
+    os.makedirs("out", exist_ok=True)
+
+    if not os.path.exists(args.dataset):
+        raise FileNotFoundError(f"Dataset not found at '{args.dataset}'")
+
+    print(f"\nLoading dataset from '{args.dataset}' into {device}...")
+    sf_data = torch.load(args.dataset, map_location=device, weights_only=False)
+    if "legal_masks" in sf_data:
+        del sf_data["legal_masks"]
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+
+    sf_data["boards"] = sf_data["boards"].contiguous()
+    sf_data["is_white"] = sf_data["is_white"].contiguous()
+    sf_data["targets"] = sf_data["targets"].contiguous()
+    if "castling_rights" in sf_data:
+        sf_data["castling_rights"] = sf_data["castling_rights"].contiguous()
+
+    print(f"Loaded {sf_data['targets'].shape[0]:,} training positions successfully.")
+
+    val_data = None
+    if args.val_data:
+        if not os.path.exists(args.val_data):
+            raise FileNotFoundError(f"Validation dataset not found at '{args.val_data}'")
+        print(f"Loading validation dataset from '{args.val_data}' into {device}...")
+        val_data = torch.load(args.val_data, map_location=device, weights_only=False)
+        if "legal_masks" in val_data:
+            del val_data["legal_masks"]
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
+        val_data["boards"] = val_data["boards"].contiguous()
+        val_data["is_white"] = val_data["is_white"].contiguous()
+        val_data["targets"] = val_data["targets"].contiguous()
+        if "castling_rights" in val_data:
+            val_data["castling_rights"] = val_data["castling_rights"].contiguous()
+        val_data["illegal_masks"] = compute_val_illegal_masks(val_data, device)
+        print(f"Loaded {val_data['targets'].shape[0]:,} validation positions (legal masks precomputed).")
+
+    sf_exec = shutil.which("stockfish") or ("./stockfish.exe" if os.path.exists("stockfish.exe") else None)
+    if not sf_exec:
+        raise RuntimeError("Stockfish binary required for evaluation gauntlet.")
+
+    test_elos = [1350, 1600]
+    base_cfg = {
+        "dim": 128,
+        "num_tokens": 256,
+        "rollout_steps": 6,
+        "num_heads": 8,
+        "head_dim": 32,
+        "untie_rollout": True,
+        "use_linear_biases": False,
+        "use_geo_offset_bias": True,
+        "lr": args.lr,
+        "batch_size": args.batch,
+        "weight_decay": 1e-4,
+        "optimizer_engine": "adamw",
+        "dropout": 0.0,
+        "grad_drop_mode": "none",
+        "grad_drop_p": 0.0,
+        "use_perp_grad": False,
+        "use_ufo": False,
+        "ufo_lambda": 0.05,
+        "use_anna": False,
+        "anna_lambda": 0.05,
+    }
+
+    anchor_cfg = {
+        **base_cfg,
+        "dropout": 0.05,
+        "grad_drop_mode": "bernoulli",
+        "grad_drop_p": 0.05,
+    }
+
+    all_arms = [
+        {
+            **anchor_cfg,
+            "name": "1. Anchor (ActDrop 0.05 + DropGrad 0.05)",
+        },
+        #{
+        #    **base_cfg,
+        #    "name": "2. Control (No Reg Baseline)",
+        #},
+        #{
+        #    **base_cfg,
+        #    "name": "3. Krein-Adam Only",
+        #    "optimizer_engine": "krein_adam",
+        #},
+        #{
+        #    **base_cfg,
+        #    "name": "4. PerpGrad Only",
+        #    "use_perp_grad": True,
+        #    "weight_decay": 0.0,
+        #},
+        {
+            **base_cfg,
+            "name": "5. UFO Only (λ=0.05)",
+            "use_ufo": True,
+        },
+        #{
+        #    **base_cfg,
+        #    "name": "6. ANNA Only (λ=0.05)",
+        #    "use_anna": True,
+        #},
+        #{
+        #    **base_cfg,
+        #    "name": "7. RepStack (ANNA + UFO)",
+        #    "use_ufo": True,
+        #    "use_anna": True,
+        #},
+        #{
+        #    **anchor_cfg,
+        #    "name": "8. Anchor + Krein-Adam",
+        #    "optimizer_engine": "krein_adam",
+        #},
+        #{
+        #    **anchor_cfg,
+        #    "name": "9. Anchor + PerpGrad",
+        #    "use_perp_grad": True,
+        #},
+        #{
+        #    **anchor_cfg,
+        #    "name": "15. Anchor + PerpGrad + krein",
+        #    "optimizer_engine": "krein_adam",
+        #    "use_perp_grad": True,
+        #},
+        #{
+        #    **anchor_cfg,
+        #    "name": "12. Anchor + PerpGrad+ wd0",
+        #    "use_perp_grad": True,
+        #    "weight_decay": 0.0,
+        #},
+        #{
+        #    **anchor_cfg,
+        #    "name": "13. Anchor + PerpGrad + krein+ wd0",
+        #    "optimizer_engine": "krein_adam",
+        #    "use_perp_grad": True,
+        #    "weight_decay": 0.0,
+        #},
+        #{
+        #    **anchor_cfg,
+        #    "name": "14. Anchor + PerpGrad + krein+ufo+ wd0",
+        #    "optimizer_engine": "krein_adam",
+        #    "use_perp_grad": True,
+        #    "use_ufo": True,
+        #    "weight_decay": 0.0,
+        #},
+        #{
+        #    **anchor_cfg,
+        #    "name": "16. Anchor + krein + ufo",
+        #    "optimizer_engine": "krein_adam",
+        #    "use_ufo": True,
+        #},
+        #{
+        #    **base_cfg,
+        #    "name": "17. base + krein + ufo",
+        #    "optimizer_engine": "krein_adam",
+        #    "use_ufo": True,
+        #},
+        #{
+        #    **base_cfg,
+        #    "name": "18. base + krein + perp",
+        #    "optimizer_engine": "krein_adam",
+        #    "use_perp_grad": True,
+        #},
+        #{
+        #    **base_cfg,
+        #    "name": "19. base + krein + ufo + perp",
+        #    "optimizer_engine": "krein_adam",
+        #    "use_perp_grad": True,
+        #    "use_ufo": True,
+        #},
+        {
+            **anchor_cfg,
+            "name": "20. Anchor + PerpGrad + UFO",
+            "use_perp_grad": True,
+            "use_ufo": True,
+            "weight_decay": 1e-4, # see note below on wd=1e-4 vs 0.0
+        },
+        {
+            **anchor_cfg,
+            "name": "21. Anchor + krein + PerpGrad + UFO",
+            "optimizer_engine": "krein_adam",
+            "use_perp_grad": True,
+            "use_ufo": True,
+            "weight_decay": 1e-4, # see note below on wd=1e-4 vs 0.0
+        },
+        #{
+        #    **anchor_cfg,
+        #    "name": "10. Anchor + RepStack (ANNA+UFO)",
+        #    "use_ufo": True,
+        #    "use_anna": True,
+        #},
+        #{
+        #    **anchor_cfg,
+        #    "name": "11. Ultimate: Anchor + Krein + RepStack + PerpGrad",
+        #    "optimizer_engine": "krein_adam",
+        #    "use_perp_grad": True,
+        #    "use_ufo": True,
+        #    "use_anna": True,
+        #    "weight_decay": 0.0,
+        #},
+    ]
+
+    sweep_arms = select_arms(all_arms, only=args.only, skip=args.skip)
+    if not sweep_arms:
+        print("[Notice] No sweep arms matched filters.")
+        return
+
+    print(
+        f" {len(sweep_arms)} Configs | {args.epochs} Epochs/Arm | LR: {args.lr:.1e} | Compile: {args.compile_mode} | "
+        f"Eval Pool: {args.eval_workers} SF workers | Gauntlet: {args.games_per_elo} Games @ Elos {test_elos} across Temps {args.eval_temps} (Max Plies: {args.max_plies})"
+    )
+    print("=" * 145)
+
+    def fmt_cell(t_dict, elo):
+        if not t_dict or elo not in t_dict:
+            return "N/A"
+        cell = t_dict[elo]
+        return f"{cell['score_str']} ({cell['mat_str'].strip()})"
+
+    def _parse_mat(cell):
+        if "mat_lead" in cell:
+            return float(cell["mat_lead"])
+        return float(cell.get("mat_str", "0").replace("cp", "").strip() or 0.0)
+
+    def compute_composite_score(res):
+        score = res.get("val_mtop1", res["top1"]) * 0.05
+        weights = {0.0: 1.0, 0.7: 0.8}
+        for temp, t_data in res["elo"].items():
+            tw = weights.get(temp, 1.0)
+            e13 = t_data.get(1350, {})
+            e16 = t_data.get(1600, {})
+            tot13 = max(1, e13.get("wins", 0) + e13.get("draws", 0) + e13.get("losses", 0))
+            tot16 = max(1, e16.get("wins", 0) + e16.get("draws", 0) + e16.get("losses", 0))
+
+            w13 = e13.get("wins", 0) / tot13
+            w16 = e16.get("wins", 0) / tot16
+            d13 = e13.get("draws", 0) / tot13
+            d16 = e16.get("draws", 0) / tot16
+            m13 = _parse_mat(e13)
+            m16 = _parse_mat(e16)
+            score += tw * ((w16 * 4.0) + (w13 * 2.0) + ((d13 + d16) * 0.75) + ((m13 + m16) / 1000.0 * 1.5))
+        return score
+
+    lb_cols = [
+        ("Params", "params", 9, ",d"),
+        ("Pos/s", "throughput", 6, ".0f"),
+        ("Loss", "loss", 7, ".4f"),
+        ("Top-1%", "top1", 6, ".1f"),
+    ]
+    if val_data is not None:
+        lb_cols.extend([
+            ("ValLoss", "val_loss", 7, ".4f"),
+            ("ValMLoss", "val_mloss", 8, ".4f"),
+            ("VMTop1%", "val_mtop1", 7, ".1f"),
+            ("BestEp", "best_val_epoch", 6, "d"),
+        ])
+    for t in args.eval_temps:
+        for e in test_elos:
+            lb_cols.append((
+                f"{e} (T={t:.1f})",
+                lambda m, temp=t, elo=e: fmt_cell(m["elo"].get(temp, {}), elo),
+                22,
+                "<22",
+            ))
+
+    lb = Leaderboard(
+        title="ANCHOR VS COMPOSABLE REGULARIZERS & NATURAL GRADIENTS LEADERBOARD",
+        columns=lb_cols,
+        name_width=44,
+    )
+
+    sf_pool = FastStockfishEvalPool(sf_exec, num_workers=args.eval_workers, hash_mb=32)
+    try:
+        for idx, arm in enumerate(sweep_arms):
+            print(f"\n[Arm {idx + 1}/{len(sweep_arms)}] Running: {arm['name']} ...")
+            seed_everything(args.seed)
+            res = train_and_eval_arm(
+                arm_cfg=arm,
+                dataset=sf_data,
+                sf_pool=sf_pool,
+                val_dataset=val_data,
+                eval_best_val=args.eval_best_val,
+                warm_start_ckpt=args.resume,
+                compile_mode=args.compile_mode,
+                epochs=args.epochs,
+                default_batch=args.batch,
+                elos=test_elos,
+                eval_temps=args.eval_temps,
+                games_per_elo=args.games_per_elo,
+                max_plies=args.max_plies,
+                amp_dtype=amp_dtype,
+                device=device,
+            )
+
+            arm_ckpt_path = f"out/sweep12_arm_{idx}.pt"
+            torch.save(
+                {
+                    "model_state_dict": res["model"].state_dict(),
+                    "config": arm,
+                    "arm_name": arm["name"],
+                    "results": {
+                        "loss": res["loss"],
+                        "top1": res["top1"],
+                        "throughput": res["throughput"],
+                        "best_val_epoch": res["best_val_epoch"],
+                        "best_val_metrics": res["best_val_metrics"],
+                        "last_val_metrics": res["last_val_metrics"],
+                        "elo": res["elo"],
+                    },
+                },
+                arm_ckpt_path,
+            )
+
+            if res["best_val_state"] is not None:
+                best_arm_ckpt_path = f"out/sweep12_arm_{idx}_best_val.pt"
+                torch.save(
+                    {
+                        "model_state_dict": res["best_val_state"],
+                        "config": arm,
+                        "arm_name": arm["name"],
+                        "epoch": res["best_val_epoch"],
+                        "val_metrics": res["best_val_metrics"],
+                    },
+                    best_arm_ckpt_path,
+                )
+
+            lb.add(
+                name=arm["name"],
+                metrics=res,
+                score=compute_composite_score(res),
+                payload={"arm": arm, "res": res},
+            )
+    finally:
+        sf_pool.close()
+
+    if not lb.rows:
+        print("[Notice] No arms completed.")
+        return
+
+    ranked = lb.render()
+    best = ranked[0]["payload"]
+    best_model = best["res"]["model"]
+
+    shape_metadata = {
+        "dim": best_model.dim,
+        "head_dim": best["arm"]["head_dim"],
+        "num_heads": best["arm"]["num_heads"],
+        "num_tokens": best["arm"]["num_tokens"],
+        "rollout_steps": best["arm"]["rollout_steps"],
+        "untie_rollout": best["arm"]["untie_rollout"],
+        "use_linear_biases": best["arm"]["use_linear_biases"],
+        "use_geo_offset_bias": best["arm"]["use_geo_offset_bias"],
+        "dropout": best["arm"]["dropout"],
+        "grad_drop_mode": best["arm"]["grad_drop_mode"],
+        "grad_drop_p": best["arm"]["grad_drop_p"],
+        "use_perp_grad": best["arm"]["use_perp_grad"],
+        "use_ufo": best["arm"]["use_ufo"],
+        "use_anna": best["arm"]["use_anna"],
+        "optimizer_engine": best["arm"]["optimizer_engine"],
+        "tensor_shapes": {k: list(v.shape) for k, v in best_model.state_dict().items()},
+    }
+
+    torch.save(
+        {
+            "model_state_dict": best_model.state_dict(),
+            "config": {**best["arm"], **shape_metadata},
+            "arm_name": best["arm"]["name"],
+            "base_checkpoint": args.resume,
+        },
+        args.champion_out,
+    )
+    print(f"\n[Champion Saved]     -> {args.champion_out} (from {best['arm']['name']})")
+    if args.resume:
+        print(f"[Pretrained Kept]    -> {args.resume} remains untouched.\n")
+
+
+if __name__ == "__main__":
+    main()

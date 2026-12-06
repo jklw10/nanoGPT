@@ -74,10 +74,8 @@ EXPERIMENTS = {
     "baseline_dot":         (True,  replace(BASE_CFG, loss_mode="dot_standard", logit_mode="dot")),
     "voronoi_cce":          (False, replace(BASE_CFG, loss_mode="voronoi_chunked", logit_mode="voronoi")),
 
-    # Power-Iteration Baseline
     "power_zipf_voronoi":   (False, replace(BASE_CFG, loss_mode="zipf_routed", tree_mode="power", logit_mode="voronoi")),
 
-    # Engine v11-Triton Approximations
     "v11_zipf_voronoi_3k":  (False,  replace(BASE_CFG, loss_mode="zipf_routed", tree_mode="v11",   logit_mode="voronoi")),
     "v11_zipf_dot_3k":      (False,  replace(BASE_CFG, loss_mode="zipf_routed", tree_mode="v11",   logit_mode="dot")),
     "v11_zipf_dot_4k":      (True, replace(BASE_CFG, loss_mode="zipf_routed", tree_mode="v11",   logit_mode="dot", k_bank=4096, k_heavy=1024)),

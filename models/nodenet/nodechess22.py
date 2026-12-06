@@ -18,7 +18,13 @@ import torch._inductor.config as inductor_config
 import torch.nn as nn
 import torch.nn.functional as F
 
-from models.chess_bot import PattBotSparringPartner
+from models.chess_bot import (
+    FastStockfishEvalPool,
+    PattBotSparringPartner,
+    StockfishEngine,
+    fast_board_to_fen,
+    uci_to_action,
+)
 
 inductor_config.disable_cpp_codegen = True
 PLY_STEP_COUNTER = 0
@@ -951,9 +957,17 @@ def train_stockfish_batch(model, dust_lr=0.001, num_games=32, target_nodes=1500,
 # ==========================================
 # 7. SHARED ROLLOUT HELPER
 # ==========================================
-def _run_env_rollout(model, env, s_w, o_w, e_w, l_w, s_b, o_b, e_b, l_b, noise, max_plies=300, thinking_steps=32, sf_engine=None, sf_nodes=1000, sf_is_black_mask=None):
+def _run_env_rollout(
+    model, env,
+    s_w, o_w, e_w, l_w,
+    s_b, o_b, e_b, l_b,
+    noise, max_plies=300, thinking_steps=32,
+    sf_pool=None, sf_elo=1350, sf_is_black_mask=None
+):
     B = env.B
-    dones, winners, plies = torch.zeros(B, dtype=torch.bool, device=env.device), torch.zeros(B, dtype=torch.int8, device=env.device), torch.zeros(B, dtype=torch.long, device=env.device)
+    dones = torch.zeros(B, dtype=torch.bool, device=env.device)
+    winners = torch.zeros(B, dtype=torch.int8, device=env.device)
+    plies = torch.zeros(B, dtype=torch.long, device=env.device)
 
     while not dones.all() and (plies < max_plies).any():
         active = ~dones
@@ -962,11 +976,13 @@ def _run_env_rollout(model, env, s_w, o_w, e_w, l_w, s_b, o_b, e_b, l_b, noise, 
         w_turn, b_turn = active & (env.players == 0), active & (env.players == 1)
 
         for turn_mask, is_white, s_b_curr, o_b_curr, e_b_curr, l_b_curr in [
-            (w_turn, True, s_w, o_w, e_w, l_w), (b_turn, False, s_b, o_b, e_b, l_b)
+            (w_turn, True, s_w, o_w, e_w, l_w),
+            (b_turn, False, s_b, o_b, e_b, l_b),
         ]:
-            if not turn_mask.any(): continue
+            if not turn_mask.any():
+                continue
 
-            if sf_engine is not None and sf_is_black_mask is not None:
+            if sf_pool is not None and sf_is_black_mask is not None:
                 sf_turn = (~sf_is_black_mask) if is_white else sf_is_black_mask
                 active_sf = turn_mask & sf_turn
                 active_agent = turn_mask & (~sf_turn)
@@ -974,26 +990,61 @@ def _run_env_rollout(model, env, s_w, o_w, e_w, l_w, s_b, o_b, e_b, l_b, noise, 
                 active_sf = torch.zeros(B, dtype=torch.bool, device=env.device)
                 active_agent = turn_mask
 
+            # Fast Stockfish Worker Pool evaluation
             if active_sf.any():
-                for i in torch.nonzero(active_sf).squeeze(-1).tolist():
-                    legals = torch.nonzero(l_masks[i] > -1e8).squeeze(-1).tolist()
-                    if not legals: dones[i], winners[i] = True, 3; continue
-                    fen = board_to_fen(env.boards[i], 0 if is_white else 1, env.castling_rights[i].tolist(), int(env.en_passant_sq[i].item()), int(env.halfmove_clock[i].item()), int(plies[i].item() // 2 + 1))
-                    bm = sf_engine.get_move(fen, nodes=sf_nodes)
-                    act = uci_to_action(bm) if bm else None
-                    actions[i] = act if act in legals else legals[0]
+                sf_indices = torch.nonzero(active_sf).squeeze(-1).tolist()
+                boards_np = env.boards.cpu().numpy()
+                rights_np = env.castling_rights.cpu().numpy()
+                ep_list = env.en_passant_sq.cpu().tolist()
+                half_list = env.halfmove_clock.cpu().tolist()
+                plies_list = plies.cpu().tolist()
+                in_chk_all = env.is_in_check(env.players, env.boards)
+                chk_list = in_chk_all.cpu().tolist()
 
+                nz_cpu = torch.nonzero(l_masks > -1e8).cpu()
+                legals_map = {i: [] for i in sf_indices}
+                sf_set = set(sf_indices)
+                for b_i, act in nz_cpu.tolist():
+                    if b_i in sf_set:
+                        legals_map[b_i].append(act)
+
+                sf_tasks = []
+                for i in sf_indices:
+                    legals = legals_map[i]
+                    if not legals:
+                        dones[i] = True
+                        winners[i] = (2 if is_white else 1) if chk_list[i] else 3
+                    else:
+                        fen = fast_board_to_fen(
+                            boards_np[i], is_white, rights_np[i],
+                            ep_list[i], half_list[i], (plies_list[i] // 2) + 1
+                        )
+                        sf_tasks.append((i, fen, legals))
+
+                if sf_tasks:
+                    sf_moves = sf_pool.play_batch(sf_tasks, elo=sf_elo)
+                    for idx, act in sf_moves.items():
+                        actions[idx] = act
+
+            # Active Inference Swarm evaluation
             if active_agent.any():
                 a_idx = torch.nonzero(active_agent).squeeze(-1)
                 e_in, th = env.get_obs(noise)
-                _, ns, no, ne, nl, _, _ = model(e_in[a_idx], th[a_idx], s_b_curr[:, a_idx, :], o_b_curr[:, a_idx, :], e_b_curr[:, a_idx], l_b_curr[:, a_idx], thinking_steps=thinking_steps)
+                _, ns, no, ne, nl, _, _ = model(
+                    e_in[a_idx], th[a_idx],
+                    s_b_curr[:, a_idx, :], o_b_curr[:, a_idx, :],
+                    e_b_curr[:, a_idx], l_b_curr[:, a_idx],
+                    thinking_steps=thinking_steps
+                )
                 s_b_curr[:, a_idx, :], o_b_curr[:, a_idx, :], e_b_curr[:, a_idx], l_b_curr[:, a_idx] = ns, no, ne, nl
                 actions[a_idx] = torch.argmax(model.get_action_logits(ns) + l_masks[a_idx], dim=-1)
 
         dones, winners = env.step(actions, dones, winners, legal_mask=l_masks)
         plies[active] += 1
         over = (plies >= max_plies) & (~dones)
-        if over.any(): dones, winners = dones | over, torch.where(over, torch.tensor(3, dtype=torch.int8, device=env.device), winners)
+        if over.any():
+            dones = dones | over
+            winners = torch.where(over, torch.tensor(3, dtype=torch.int8, device=env.device), winners)
 
     return winners
 
@@ -1044,32 +1095,43 @@ def run_internal_tournament(model, agent_state, agent_output, agent_error, agent
         'noise': agent_noise[best:best+1].clone()
     }
 
-def run_stockfish_gauntlet(model, champ, thinking_steps=32, node_levels=[100, 500, 1000, 1500, 3000], games_per_tier=20, device="cuda"):
-    sf_exec = shutil.which("stockfish")
+def run_stockfish_gauntlet(model, champ, thinking_steps=32, elo_levels=[1000, 1500, 2000, 3000], games_per_tier=100, num_workers=8, device="cuda"):
+    sf_exec = shutil.which("stockfish") or ("./stockfish.exe" if os.path.exists("stockfish.exe") else None)
     if sf_exec is None:
         print("[Gauntlet] Stockfish binary not found. Skipping.")
         return
-    print(f"\n---> Stockfish Multi-Tier Gauntlet ({games_per_tier} g/tier @ {thinking_steps} Thinking Steps)")
-    for nodes in node_levels:
-        sf = StockfishEngine(sf_exec)
-        env = GuardrailedTorchChess(games_per_tier, device)
-        sf_is_black = torch.arange(games_per_tier, device=device) < (games_per_tier // 2)
 
-        winners = _run_env_rollout(
-            model, env,
-            champ['state'].expand(-1, games_per_tier, -1).clone(), champ['output'].expand(-1, games_per_tier, -1).clone(),
-            champ['error_ema'].expand(-1, games_per_tier).clone(), champ['lp_ema'].expand(-1, games_per_tier).clone(),
-            champ['state'].expand(-1, games_per_tier, -1).clone(), champ['output'].expand(-1, games_per_tier, -1).clone(),
-            champ['error_ema'].expand(-1, games_per_tier).clone(), champ['lp_ema'].expand(-1, games_per_tier).clone(),
-            torch.full((games_per_tier,), 0.001, device=device),
-            thinking_steps=thinking_steps, sf_engine=sf, sf_nodes=nodes, sf_is_black_mask=sf_is_black
-        )
-        sf.close()
-        ag_w = (((winners == 1) & sf_is_black) | ((winners == 2) & (~sf_is_black))).sum().item()
-        sf_w = (((winners == 2) & sf_is_black) | ((winners == 1) & (~sf_is_black))).sum().item()
-        draws = (winners == 3).sum().item()
-        print(f"  SF @ {nodes:5d} nodes => Ag WINS: {ag_w:2d} | Draws: {draws:2d} | Ag Losses: {sf_w:2d} | Score: {((ag_w + 0.5 * draws) / games_per_tier) * 100.0:4.1f}%")
+    workers = min(num_workers, games_per_tier, os.cpu_count() or 4)
+    print(f"\n---> Stockfish Multi-Tier Elo Gauntlet ({games_per_tier} g/tier @ {thinking_steps} Thinking Steps | {workers} SF Workers)")
+    sf_pool = FastStockfishEvalPool(sf_exec, num_workers=workers, hash_mb=32)
 
+    try:
+        for elo in elo_levels:
+            env = GuardrailedTorchChess(games_per_tier, device)
+            sf_is_black = torch.arange(games_per_tier, device=device) < (games_per_tier // 2)
+
+            winners = _run_env_rollout(
+                model, env,
+                champ['state'].expand(-1, games_per_tier, -1).clone(), champ['output'].expand(-1, games_per_tier, -1).clone(),
+                champ['error_ema'].expand(-1, games_per_tier).clone(), champ['lp_ema'].expand(-1, games_per_tier).clone(),
+                champ['state'].expand(-1, games_per_tier, -1).clone(), champ['output'].expand(-1, games_per_tier, -1).clone(),
+                champ['error_ema'].expand(-1, games_per_tier).clone(), champ['lp_ema'].expand(-1, games_per_tier).clone(),
+                torch.full((games_per_tier,), 0.001, device=device),
+                thinking_steps=thinking_steps, sf_pool=sf_pool, sf_elo=elo, sf_is_black_mask=sf_is_black
+            )
+
+            ag_w = (((winners == 1) & sf_is_black) | ((winners == 2) & (~sf_is_black))).sum().item()
+            sf_w = (((winners == 2) & sf_is_black) | ((winners == 1) & (~sf_is_black))).sum().item()
+            draws = (winners == 3).sum().item()
+
+            wm, bm = env.get_material()
+            mat_lead = torch.where(sf_is_black, wm - bm, bm - wm).float().mean().item()
+            score_pct = ((ag_w + 0.5 * draws) / games_per_tier) * 100.0
+
+            print(f"  SF @ Elo {elo:5d} => Ag WINS: {ag_w:3d} | Draws: {draws:3d} | Ag Losses: {sf_w:3d} | "
+                  f"Score: {score_pct:5.1f}% | Mat Lead: {mat_lead:+5.0f} cp")
+    finally:
+        sf_pool.close()
 # ==========================================
 # 9. LIFELONG TRAINING & MIGRATION LOADER
 # ==========================================
@@ -1374,10 +1436,11 @@ def run_agent_experiment(args):
     }, champ_file)
     print(f"[Champion Checkpoint Saved] -> {champ_file} (Completed Games: {completed_games:,})")
 
-    node_levels = [int(x) for x in args.sf_gauntlet_nodes.split(",")]
+    elo_levels = [int(x.strip()) for x in args.sf_gauntlet_elo.split(",") if x.strip()]
     run_stockfish_gauntlet(
         compiled_model, champion, thinking_steps=args.thinking_steps,
-        node_levels=node_levels, games_per_tier=args.sf_gauntlet_games, device=device
+        elo_levels=elo_levels, games_per_tier=args.sf_gauntlet_games,
+        num_workers=args.sf_workers, device=device
     )
 
 # ==========================================
@@ -1399,7 +1462,7 @@ def parse_args():
     parser.add_argument("--eval_only", action="store_true")
 
     # GPU ChessBot Sparring Opponent
-    parser.add_argument("--bot_ckpt", type=str, default="out/dialectic_patt_bot.pt", help="Path to DialecticPattChessBot checkpoint")
+    parser.add_argument("--bot_ckpt", type=str, default="out/3m_drop_20e_bestval.pt", help="Path to DialecticPattChessBot checkpoint")
     parser.add_argument("--bot_temp", type=float, default=0.0, help="Sampling temperature for GPU sparring bot")
 
     # Swarm Architecture & Geometry
@@ -1420,9 +1483,10 @@ def parse_args():
     parser.add_argument("--dust_grad_clip", type=float, default=1.0)
 
     # Chess Simulation & Gauntlet
-    parser.add_argument("--halfmove_limit", type=int, default=100)
-    parser.add_argument("--sf_gauntlet_nodes", type=str, default="100,500,1000,1500,3000")
-    parser.add_argument("--sf_gauntlet_games", type=int, default=20)
+    parser.add_argument("--halfmove_limit", type=int, default=200)
+    parser.add_argument("--sf_gauntlet_elo", type=str, default="400,800,1600,2000", help="Comma-separated Stockfish Elo ratings for gauntlet")
+    parser.add_argument("--sf_gauntlet_games", type=int, default=500, help="Games per Elo tier in gauntlet")
+    parser.add_argument("--sf_workers", type=int, default=8, help="Number of concurrent Stockfish workers in pool")
 
     return parser.parse_args()
 
@@ -1432,3 +1496,4 @@ if __name__ == "__main__":
     torch.cuda.init()
     torch.set_float32_matmul_precision('high')
     run_agent_experiment(args)
+
