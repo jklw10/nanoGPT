@@ -6,6 +6,7 @@ import pickle
 import queue
 import threading
 
+import random
 import numpy as np
 import tiktoken
 import torch
@@ -2010,7 +2011,6 @@ def get_get_batch(block_size, batch_size, dataset, device, always_byte=False, sk
         default_task = 'pretrain'
     
     if always_byte:
-        # Build GPU byte loaders per task for both train and val splits
         byte_loaders = {}
         for task_name, dataset_name in datasets_dict.items():
             data_dir = os.path.join('data', dataset_name)
@@ -2037,47 +2037,95 @@ def get_get_batch(block_size, batch_size, dataset, device, always_byte=False, sk
         data_dir = os.path.join('data', dataset_name)
         train_path = os.path.join(data_dir, 'train.bin')
         val_path = os.path.join(data_dir, 'val.bin')
-        
+
         memmaps[task_name] = {
             'train': np.memmap(train_path, dtype=np.uint16, mode='r'),
-            'val': np.memmap(val_path, dtype=np.uint16, mode='r')
+            'val': np.memmap(val_path, dtype=np.uint16, mode='r'),
         }
-    
+
+    is_cuda = str(device).startswith('cuda')
+    n_slots = 4
+    pin_slots: list[torch.Tensor | None] = [None] * n_slots
+    slot_idx = 0
+
+    def _get_slot(bs_cur: int, n_need: int) -> torch.Tensor:
+        nonlocal slot_idx
+        s = slot_idx
+        slot_idx = (slot_idx + 1) % n_slots
+        buf = pin_slots[s]
+        if buf is None or buf.shape[0] < bs_cur or buf.shape[1] < n_need:
+            buf = torch.empty((bs_cur, n_need), dtype=torch.int16, pin_memory=is_cuda)
+            pin_slots[s] = buf
+        return buf
+
     def get_batch(split, size=None, index=None, task=None):
         if task is None:
             task = default_task
         if size is None:
             size = block_size
-        
+
         data = memmaps[task][split]
+        n_need = size if single else (size + 1)
+
+        # FAST PATH: Sequential / Contiguous Slice by Start Integer Offset
+        if isinstance(index, int):
+            bs_cur = batch_size
+            tot_tokens = bs_cur * n_need
+            if index + tot_tokens > len(data):
+                # Clamp at end of dataset
+                bs_cur = (len(data) - index) // n_need
+                if bs_cur <= 0:
+                    return None
+                tot_tokens = bs_cur * n_need
+
+            buf = _get_slot(bs_cur, n_need)
+            buf_np = buf.numpy().view(np.uint16)
+            # 1 single C-level bulk memcpy
+            buf_np[:bs_cur, :n_need] = data[index : index + tot_tokens].reshape(bs_cur, n_need)
+
+            g = buf[:bs_cur, :n_need].to(device, non_blocking=is_cuda)
+            toks = g.long() & 0xFFFF
+            if single:
+                return toks
+            return toks[:, :size].contiguous(), toks[:, 1:size + 1].contiguous()
+
+        # RANDOM / INDEXED LIST PATH
         if index is None:
-            max_idx = len(data) - size
-            if max_idx <= 0:
+            max_idx = len(data) - n_need
+            low = min(skip, max_idx - 1) if skip > 0 else 0
+            if max_idx <= low:
                 ix = torch.zeros((batch_size,), dtype=torch.long)
             else:
-                ix = torch.randint(max_idx, (batch_size,))
+                ix = torch.randint(low, max_idx, (batch_size,))
         else:
             ix = index
-            
-        x = torch.stack([torch.from_numpy(data[i:i+size].astype(np.int64)) for i in ix])
-        if not single:
-            y = torch.stack([torch.from_numpy(data[i+1:i+1+size].astype(np.int64)) for i in ix])
 
-        if device == 'cuda':
-            x = x.pin_memory().to(device, non_blocking=True)
-            if not single:
-                y = y.pin_memory().to(device, non_blocking=True)
-        else:
-            x = x.to(device)
-            if not single:
-                y = y.to(device)
-                
+        bs_cur = len(ix)
+        buf = _get_slot(bs_cur, n_need)
+        buf_np = buf.numpy().view(np.uint16)
+        for b, i in enumerate(ix.tolist()):
+            buf_np[b, :n_need] = data[i:i + n_need]
+
+        g = buf[:bs_cur, :n_need].to(device, non_blocking=is_cuda)
+        toks = g.long() & 0xFFFF
         if single:
-            return x
-        return x, y
-        
-    return get_batch
+            return toks
+        return toks[:, :size].contiguous(), toks[:, 1:size + 1].contiguous()
 
+    # Convenience method: stream the entire dataset linearly without replacement
+    def iter_epoch(split="train", size=None, task=None):
+        if task is None:
+            task = default_task
+        if size is None:
+            size = block_size
+        n_need = size if single else (size + 1)
+        step = batch_size * n_need
+        total_len = len(memmaps[task][split])
+        for start in range(0, total_len - step, step):
+            yield get_batch(split, size=size, index=start, task=task)
+
+    get_batch.iter_epoch = iter_epoch
+    return get_batch
 
 import torchvision
 from torch.utils.data import DataLoader, Subset
@@ -2459,3 +2507,31 @@ def somatic_hunger_switch(s_traj: torch.Tensor) -> torch.Tensor:
 
 def weight_decay_shrink(lr: torch.Tensor, wd: float = 0.1, max_shrink: float = 0.01) -> torch.Tensor:
     return 1.0 - (lr * wd).clamp(max=max_shrink)
+
+
+def seed_all(seed: int) -> None:
+    random.seed(seed)
+    if np is not None:
+        np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
+def capture_rng_state():
+    return (
+        random.getstate(),
+        np.random.get_state() if np is not None else None,
+        torch.get_rng_state(),
+        torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
+    )
+
+
+def restore_rng_state(state) -> None:
+    py_state, np_state, cpu_state, cuda_state = state
+    random.setstate(py_state)
+    if np is not None and np_state is not None:
+        np.random.set_state(np_state)
+    torch.set_rng_state(cpu_state)
+    if cuda_state is not None and torch.cuda.is_available():
+        torch.cuda.set_rng_state_all(cuda_state)

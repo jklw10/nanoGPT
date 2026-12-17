@@ -22,6 +22,7 @@ from models.non_ml.triton_clusters import (
     kvars_fit,
 )
 from optimizers.kreinadam import UnifiedKreinEntropicOptimizer
+from optimizers.triton_poincare_soap import PoincareSOAPOptimizer
 import parts.utils as utils
 
 torch._inductor.config.disable_cpp_codegen = True

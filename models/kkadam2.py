@@ -10,6 +10,7 @@ Head-to-head OpenWebText LM benchmark (dense_zipf_poinc_4k) comparing:
 from dataclasses import dataclass, replace
 import math
 import time
+import cut_cross_entropy
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -24,6 +25,8 @@ from models.non_ml.triton_clusters import (
 )
 from optimizers.kreinadam import UnifiedKreinEntropicOptimizer
 from optimizers.tritonkkadam import LeanKreinEntropicOptimizer
+from optimizers.kkadam3 import UncollapsedKreinOptimizer
+from optimizers.triton_poincare_soap import PoincareSOAPOptimizer
 import parts.utils as utils
 
 torch._inductor.config.disable_cpp_codegen = True
@@ -117,6 +120,8 @@ class Config:
     lean_lambda_ngd: float = 1.0
     lean_use_sm: bool = True
     lean_use_grms: bool = False
+    use_soap: bool = False
+    kron_freq: int = 10
 
 
 BASE_CFG = Config()
@@ -125,18 +130,45 @@ EXPERIMENTS = {
     # 1. Baseline AdamW
     "poinc_adamw": (False, BASE_CFG),
 
-    # 2. Original UnifiedKreinEntropicOptimizer (Kron off, GRMS on)
     "poinc_krein_orig": (False, replace(
         BASE_CFG, optimizer_engine="krein_adam", weight_decay=0.01
     )),
 
-    # 3. LeanKrein (strict zero-curl: SM sandwich on, GRMS off)
     "poinc_lean_clean": (False, replace(
         BASE_CFG, optimizer_engine="lean_krein", weight_decay=0.01,
         lean_use_sm=True, lean_use_grms=False,
     )),
-
-    # 4. LeanKrein + GRMS ablation
+    "poinc_true_krein": (False, replace(
+        BASE_CFG, optimizer_engine="true_krein", weight_decay=0.01,
+        lean_use_sm=True, lean_use_grms=True,
+    )),
+    "adam_cce": (True, replace(
+        BASE_CFG, optimizer_engine="adam", weight_decay=0.01,
+        loss_mode = "cce"
+    )),
+    "poinc_soap_50_cce": (True, replace(
+        BASE_CFG, optimizer_engine="krein5", weight_decay=0.01,
+        lean_use_grms=True,
+        use_soap = True,
+        kron_freq = 50,
+        loss_mode = "cce"
+    )),
+    "poinc_soap_50": (True, replace(
+        BASE_CFG, optimizer_engine="krein5", weight_decay=0.01,
+        lean_use_grms=True,
+        use_soap = True,
+        kron_freq = 50,
+    )),
+    "poinc_soap_10": (False, replace(
+        BASE_CFG, optimizer_engine="krein5", weight_decay=0.01,
+        lean_use_grms=True,
+        use_soap = True,
+    )),
+    "poinc_krein5_soapless": (False, replace(
+        BASE_CFG, optimizer_engine="krein5", weight_decay=0.01,
+        lean_use_grms=True,
+        use_soap = False,
+    )),
     "poinc_lean_grms": (False, replace(
         BASE_CFG, optimizer_engine="lean_krein", weight_decay=0.01,
         lean_use_sm=True, lean_use_grms=True,
@@ -147,7 +179,7 @@ EXPERIMENTS = {
         use_anna=True,
     )),
     # 5. LeanKrein + GRMS + KVarsANNA A/B verification
-    "poinc_lean_grms_anna": (True, replace(
+    "poinc_lean_grms_anna": (False, replace(
         BASE_CFG, optimizer_engine="lean_krein", weight_decay=0.01,
         lean_use_sm=True, lean_use_grms=True,
         use_anna=True,
@@ -760,7 +792,16 @@ class GPT(nn.Module):
 
         h_flat = h.view(-1, self.cfg.n_embd)
         t_flat = targets.view(-1)
-        ce_loss = self._loss_zipf_routed(h_flat, t_flat)
+        if self.cfg.loss_mode == "zipf_routed":
+            ce_loss = self._loss_zipf_routed(h_flat, t_flat)
+        elif self.cfg.loss_mode == "cce":
+            ce_loss = cut_cross_entropy.linear_cross_entropy(h.to(torch.bfloat16), 
+                                        self.lm_head.weight.to(torch.bfloat16), 
+                                        targets, 
+                                        impl='torch_compile')
+        else:
+            logits = self.lm_head(h)
+            ce_loss = F.cross_entropy(logits.reshape(-1, logits.shape[-1]), targets.reshape(-1))
 
         return h, ce_loss, mlp_acts_list, res_acts_list
 
@@ -802,7 +843,6 @@ def _warmup_vocab_graphs(active: dict[str, Config]):
         warmup_kmeans_graphs([dim], sub_n=eff_n, metric="poincare", half_x=True, device=BASE_CFG.device)
         warmup_polish_graphs([dim], sub_n=eff_n, steps=3, metric="poincare", half_x=True, device=BASE_CFG.device)
 
-
 def run_benchmarks():
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.allow_tf32 = True
@@ -810,16 +850,23 @@ def run_benchmarks():
 
     active = {k: replace(cfg, vocab_size=vocab_size) for k, (enabled, cfg) in EXPERIMENTS.items() if enabled}
     print(f"Device: {BASE_CFG.device} | Vocab: {vocab_size} | Active: {list(active.keys())}")
+
+    # Deterministic validation set from BASE_CFG.seed
+    utils.seed_all(BASE_CFG.seed)
     val_batches = [get_batch("val", BASE_CFG.block_size) for _ in range(BASE_CFG.eval_iters)]
+
+    # Deterministic, isolated RNG stream for training batches (independent of eval_iters & active models)
+    utils.seed_all(BASE_CFG.seed + 1)
+    data_rng_state = utils.capture_rng_state()
+    bx_s, by_s = get_batch("train", BASE_CFG.block_size)
 
     _warmup_vocab_graphs(active)
 
     raw_models, models, optimizers, cfgs = {}, {}, {}, {}
     ufos, ufo_opts, anna_mgrs = {}, {}, {}
-    bx_s, by_s = get_batch("train", BASE_CFG.block_size)
 
     for name, cfg in active.items():
-        torch.manual_seed(cfg.seed)
+        utils.seed_all(cfg.seed)
         m = GPT(cfg).to(cfg.device)
         m.refresh_vocab_tree()
 
@@ -838,6 +885,32 @@ def run_benchmarks():
                 use_kron=cfg.use_krein_kron,
                 use_krein_space=cfg.use_krein_space,
                 use_grms=True,
+            )
+        elif cfg.optimizer_engine == "true_krein":
+            opt = UncollapsedKreinOptimizer(
+                m.parameters(),
+                lr=cfg.learning_rate,
+                beta1=0.9,
+                beta2=0.999,
+                weight_decay=cfg.weight_decay,
+                tension_decay=0.5,
+                slack_ratio=1.0,
+                gamma=cfg.krein_gamma,
+                delta=cfg.lean_delta,
+                lambda_ngd=cfg.lean_lambda_ngd,
+                use_grms=cfg.lean_use_grms,
+
+            )
+        elif cfg.optimizer_engine == "krein5":
+            opt = PoincareSOAPOptimizer(
+                m.parameters(),
+                lr=cfg.learning_rate,
+                beta1=0.9,
+                beta2=0.999,
+                weight_decay=cfg.weight_decay,
+                use_grms=cfg.lean_use_grms,
+                use_soap=cfg.use_soap,
+                kron_freq=cfg.kron_freq,
             )
         elif cfg.optimizer_engine == "lean_krein":
             opt = LeanKreinEntropicOptimizer(
@@ -899,9 +972,14 @@ def run_benchmarks():
     print("-" * 155)
 
     interval_timing = {n: 0.0 for n in models.keys()}
+    utils.seed_all(BASE_CFG.seed + 2)
 
     for it in range(BASE_CFG.max_iters):
+        model_rng_state = utils.capture_rng_state()
+        utils.restore_rng_state(data_rng_state)
         bx, by = get_batch("train", BASE_CFG.block_size)
+        data_rng_state = utils.capture_rng_state()
+        utils.restore_rng_state(model_rng_state)
         step = it + 1
         is_eval = (step % BASE_CFG.eval_interval == 0 or step == BASE_CFG.max_iters)
 

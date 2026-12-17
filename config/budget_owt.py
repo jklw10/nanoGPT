@@ -18,8 +18,8 @@ batch_size = 64
 block_size = 64  
 
 n_layer = 4
-n_head = 6 
-n_embd = 228  
+n_head = 8
+n_embd = 256  
 dropout = 0.0 
 
 weight_decay = 0.1

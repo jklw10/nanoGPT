@@ -39,7 +39,8 @@ from parts.sweep import (
 )
 
 try:
-    from optimizers.tritonkkadam import LeanKreinEntropicOptimizer
+    #from optimizers.tritonkkadam import LeanKreinEntropicOptimizer
+    from optimizers.triton_poincare_soap import PoincareSOAPOptimizer 
     HAS_KREIN = True
 except ImportError:
     HAS_KREIN = False
@@ -57,7 +58,30 @@ except ImportError:
 # =====================================================================
 # 1. AUXILIARY REGULARIZERS: PerpGrad, UFO, ANNA (Graph), KVarsANNA (LM)
 # =====================================================================
+def wsd_scheduler(
+    optimizer: torch.optim.Optimizer,
+    total_steps: int,
+    steps_per_epoch: int,
+    warmup_frac: float = 0.04,
+    decay_epochs: float = 2.0,
+    min_lr_ratio: float = 0.02,
+    decay_type: str = "cosine",  # "cosine" or "linear"
+):
+    warmup_steps = max(1, int(round(warmup_frac * total_steps)))
+    decay_steps = max(1, int(round(decay_epochs * steps_per_epoch)))
+    stable_end = max(warmup_steps, total_steps - decay_steps)
 
+    def lr_lambda(step: int) -> float:
+        if step < warmup_steps:
+            return float(step + 1) / float(warmup_steps)
+        if step < stable_end:
+            return 1.0
+        progress = min(1.0, float(step - stable_end) / float(max(1, total_steps - stable_end)))
+        if decay_type == "linear":
+            return min_lr_ratio + (1.0 - min_lr_ratio) * (1.0 - progress)
+        return min_lr_ratio + 0.5 * (1.0 - min_lr_ratio) * (1.0 + math.cos(math.pi * progress))
+
+    return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
 @torch.no_grad()
 def apply_perp_grad(model: nn.Module, eps: float = 1e-12) -> None:
     """Strip radial gradient components to keep trajectory on the spherical manifold."""
@@ -865,11 +889,8 @@ def train_and_eval_arm(
     # Optimizer engine selection
     param_groups = split_decay_params(model, lr=lr, weight_decay=wd)
     if optimizer_engine in ("krein_adam", "lean_krein"):
-        if not HAS_KREIN:
-            raise ImportError(
-                "LeanKreinEntropicOptimizer requested but could not be imported from optimizers.tritonkkadam"
-            )
-        optimizer = LeanKreinEntropicOptimizer(
+        
+        optimizer = PoincareSOAPOptimizer(
             param_groups,
             lr=lr,
             beta1=0.9,
@@ -879,6 +900,7 @@ def train_and_eval_arm(
             lambda_ngd=arm_cfg.get("lean_lambda_ngd", 1.0),
             weight_decay=wd,
             use_grms=lean_use_grms,
+            use_soap=arm_cfg.get("use_soap", True),
         )
     else:
         optimizer = torch.optim.AdamW(param_groups, fused=(device.type == "cuda"))
@@ -937,7 +959,21 @@ def train_and_eval_arm(
             use_rank1=arm_cfg.get("kvars_anna_use_rank1", False),
         )
 
-    scheduler = cosine_warmup_scheduler(optimizer, total_steps, warmup_frac=warmup_frac, min_lr_ratio=min_lr_ratio)
+    lr_schedule = arm_cfg.get("lr_schedule", "cosine")
+    if lr_schedule == "wsd":
+        scheduler = wsd_scheduler(
+            optimizer,
+            total_steps=total_steps,
+            steps_per_epoch=steps_per_epoch,
+            warmup_frac=warmup_frac,
+            decay_epochs=arm_cfg.get("decay_epochs", 2.0),
+            min_lr_ratio=arm_cfg.get("min_lr_ratio", 0.02),
+            decay_type=arm_cfg.get("wsd_decay_type", "cosine"),
+        )
+    else:
+        scheduler = cosine_warmup_scheduler(
+            optimizer, total_steps, warmup_frac=warmup_frac, min_lr_ratio=min_lr_ratio
+        )
     param_count = sum(p.numel() for p in model.parameters() if p.requires_grad)
 
     opt_str = (
@@ -1281,22 +1317,75 @@ def main():
         #    "name": "2. Anchor + ANNA-Graph (Normal, λ=0.05)",
         #    "use_anna": True,
         #},
+        
+        #{
+        #    **anchor_cfg,
+        #    "name": "7. Anchor + krein5_soap ",
+        #    "optimizer_engine": "lean_krein",
+        #    #"use_kvars_anna": True,
+        #},
+        #{
+        #    **anchor_cfg,
+        #    "name": "8. Anchor + krein5",
+        #    "optimizer_engine": "lean_krein",
+        #},
+        #{
+        #    **anchor_cfg,
+        #    "name": "10. Anchor + krein5_soap + KVarsANNA + ufo + perp (LM, λ=0.02)",
+        #    "optimizer_engine": "lean_krein",
+        #    "use_kvars_anna": True,
+        #    "use_perp_grad": True,
+        #    "use_ufo": True,
+        #    #"weight_decay": 1e-4,
+        #},
+        #{
+        #    **anchor_cfg,
+        #    "name": "11. Anchor + krein5_soap  + ufo + perp",
+        #    "optimizer_engine": "lean_krein",
+        #    "use_perp_grad": True,
+        #    "use_ufo": True,
+        #    #"weight_decay": 1e-4,
+        #},
+        #{
+        #    **anchor_cfg,
+        #    "name": "12. Anchor + krein5_soap  + ufo",
+        #    "optimizer_engine": "lean_krein",
+        #    "use_ufo": True,
+        #    #"weight_decay": 1e-4,
+        #},
+        #{
+        #    **anchor_cfg,
+        #    "name": "13. Anchor + krein5_soap + perp",
+        #    "optimizer_engine": "lean_krein",
+        #    "use_perp_grad": True,
+        #    #"weight_decay": 1e-4,
+        #},
+        #{
+        #    **base_cfg,
+        #    "name": "14. Anchor + krein5_soap + ufo ",
+        #    "optimizer_engine": "lean_krein",
+        #    "use_ufo": True,
+        #    #"weight_decay": 1e-4,
+        #},
         {
-            **anchor_cfg,
-            "name": "5. Anchor + krein3",
+            **base_cfg,
+            "name": "15. Anchor + krein5_soap + ufo wsd ",
             "optimizer_engine": "lean_krein",
+            "use_ufo": True,
+            "lr_schedule":"wsd",
+            #"weight_decay": 1e-4,
         },
         #{
         #    **anchor_cfg,
-        #    "name": "4. Anchor + krein3 + KVarsANNA (LM, λ=0.02)",
+        #    "name": "9. Anchor + krein5_soap + KVarsANNA (LM, λ=0.02)",
         #    "optimizer_engine": "lean_krein",
         #    "use_kvars_anna": True,
         #},
-        {
-            **anchor_cfg,
-            "name": "3. Anchor + KVarsANNA (LM, λ=0.02)",
-            "use_kvars_anna": True,
-        },
+        #{
+        #    **anchor_cfg,
+        #    "name": "3. Anchor + KVarsANNA (LM, λ=0.02)",
+        #    "use_kvars_anna": True,
+        #},
         # --- UFO + PerpGrad + LeanKrein comparisons ---
         #{
         #    **anchor_cfg,

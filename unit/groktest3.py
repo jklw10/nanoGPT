@@ -25,7 +25,10 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from optimizers.kkadam3 import UncollapsedKreinOptimizer
+from optimizers.kkadam2 import LeanKreinEntropicOptimizer
 from optimizers.kreinadam import UnifiedKreinEntropicOptimizer
+from optimizers.poincare_soap import PoincareSOAPOptimizer
 from parts.utils import cosine_decay
 
 
@@ -320,6 +323,8 @@ class ExperimentConfig:
     use_ufo_mlp: bool = False
     use_perp_grad: bool = False
     use_wnll: bool = False
+    use_soap: bool = False
+    use_grms: bool = False
     
     # Hyperparams
     anna_lambda: float = 1.0
@@ -341,6 +346,15 @@ BASE_COMBO = ExperimentConfig(
     use_ufo_mlp=True,
     use_perp_grad=True,
     use_wnll=True,
+)
+BASE = ExperimentConfig(
+    optimizer_engine="adamw",
+    weight_decay=0.1,  # Balanced WD to coexist smoothly with PerpGrad
+    lr=1e-3,
+    use_anna=False,
+    use_ufo_mlp=False,
+    use_perp_grad=False,
+    use_wnll=False,
 )
 
 EXPERIMENTS: Dict[str, ExperimentConfig] = {
@@ -370,7 +384,14 @@ EXPERIMENTS: Dict[str, ExperimentConfig] = {
     
 
     # 4. 2nd-Order Unified Stack
-    "krein_combo": replace(BASE_COMBO, optimizer_engine="krein_adam", weight_decay=0.1, use_perp_grad=False, use_wnll=False),
+    #"krein_combo": replace(BASE_COMBO, optimizer_engine="krein1", weight_decay=0.1, use_wnll=False, use_perp_grad=False),
+    #"krein1": replace(BASE, optimizer_engine="krein1", weight_decay=0.1, ),
+    #"krein3": replace(BASE, optimizer_engine="krein3", weight_decay=0.1, ),
+    #"krein4": replace(BASE, optimizer_engine="krein4", weight_decay=0.1, ),
+    #"krein5": replace(BASE, optimizer_engine="krein5", weight_decay=0.1, ),
+    #"krein5_soap": replace(BASE, optimizer_engine="krein5", weight_decay=0.1, use_soap=True),
+    "krein5_grms_s": replace(BASE, optimizer_engine="krein5", weight_decay=0.1, use_soap=True, use_grms=True),
+    "krein5_grms": replace(BASE, optimizer_engine="krein5", weight_decay=0.1, use_grms=True),
 }
 
 
@@ -427,7 +448,7 @@ class RunState:
         self.model = maybe_compile(raw_model, args.compile)
 
         use_fused = device.type == "cuda"
-        if cfg.optimizer_engine == "krein_adam":
+        if cfg.optimizer_engine == "krein1":
             self.optimizer = UnifiedKreinEntropicOptimizer(
                 self.model.parameters(),
                 lr=cfg.lr,
@@ -442,6 +463,35 @@ class RunState:
                 use_kron=False,
                 use_krein_space=True,
                 use_grms=True,
+            )
+        elif cfg.optimizer_engine == "krein4":
+            self.optimizer = UncollapsedKreinOptimizer(
+                self.model.parameters(),
+                lr=cfg.lr,
+                beta1=0.9,
+                beta2=0.98,
+                gamma=cfg.krein_gamma,
+                weight_decay=cfg.weight_decay,
+            )
+        elif cfg.optimizer_engine == "krein3":
+            self.optimizer = LeanKreinEntropicOptimizer(
+                self.model.parameters(),
+                lr=cfg.lr,
+                beta1=0.9,
+                beta2=0.98,
+                gamma=cfg.krein_gamma,
+                weight_decay=cfg.weight_decay,
+            )
+        elif cfg.optimizer_engine == "krein5":
+            self.optimizer = PoincareSOAPOptimizer(
+                self.model.parameters(),
+                lr=cfg.lr,
+                beta1=0.9,
+                beta2=0.98,
+                gamma=cfg.krein_gamma,
+                weight_decay=cfg.weight_decay,
+                use_soap=cfg.use_soap,
+                use_grms=cfg.use_grms,
             )
         else:
             self.optimizer = torch.optim.AdamW(
