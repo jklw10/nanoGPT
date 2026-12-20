@@ -5,6 +5,7 @@ import math
 import torch
 import torch.nn.functional as F
 
+import gc
 from models.non_ml.triton_utils import (
     assign_and_weights,
     sort_and_cluster_stats,
@@ -1551,10 +1552,20 @@ def triton_reproject_lloyd_step(
     )
     return C_pol
 
+def clear_graph_caches(device: str | torch.device | None = None) -> None:
+    """Drop all cached CUDA graphs and release their private memory pools."""
+    
+    torch.cuda.synchronize(device)
+    _KMEANS_GRAPH_CACHE.clear()
+    _REPROJ_GRAPH_CACHE.clear()
+    _POLISH_GRAPH_CACHE.clear()
+    gc.collect()
+    torch.cuda.empty_cache()
 
 # =====================================================================
 # 6. Self-Test & Validation Harness
 # =====================================================================
+
 
 if __name__ == "__main__":
     import time

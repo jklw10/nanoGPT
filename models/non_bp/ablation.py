@@ -1,13 +1,16 @@
 # models/non_bp/ablation.py
 import argparse
 from dataclasses import replace
+import time as _time
 import tiktoken
 import torch
 
-import time as _time
 import parts.utils as utils
-from models.non_bp.core import (
+from models.non_bp.infer import (
+    DEFAULT_AGREE_COLS,
+    EXPERT_IDX,
     EXPERT_NAMES,
+    META_IDX,
     NonBPConfig,
     eval_mpoe,
     evaluate_real_niah,
@@ -16,6 +19,7 @@ from models.non_bp.core import (
     generate_text,
     load_or_build_sppmi,
     load_or_train_nonbp_model,
+    evaluate_ebm_vs_clean,
 )
 
 
@@ -24,14 +28,22 @@ def main():
     torch.backends.cudnn.allow_tf32 = True
     torch.set_float32_matmul_precision("high")
 
-    ap = argparse.ArgumentParser(description="Head-to-head benchmark for Non-BP recipes")
+    ap = argparse.ArgumentParser(description="Head-to-head ablation benchmark for Pruned Non-BP architecture")
     ap.add_argument("--steps", type=int, default=2500, help="Training steps per model (e.g. 500, 2500, or 10000)")
     ap.add_argument("--retrain", action="store_true", help="Force retrain checkpoint")
+    ap.add_argument("--no-compile", action="store_true", help="Disable torch.compile during training")
+    ap.add_argument("--no-bf16", action="store_true", help="Disable bf16 during training")
     args = ap.parse_args()
 
     base_cfg = NonBPConfig()
     decode, V_sz = utils.get_meta(base_cfg.dataset, always_byte=base_cfg.always_byte)
-    cfg = replace(base_cfg, vocab_size=V_sz, max_iters=args.steps)
+    cfg = replace(
+        base_cfg,
+        vocab_size=V_sz,
+        max_iters=args.steps,
+        compile_train=not args.no_compile,
+        train_bf16=not args.no_bf16,
+    )
     sppmi_uv = load_or_build_sppmi(cfg, V_sz)
 
     gb512 = utils.get_get_batch(512, 16, cfg.dataset, cfg.device)
@@ -53,7 +65,11 @@ def main():
     )
     if m.dev.type == "cuda":
         torch.cuda.empty_cache()
-        print(f"[MEM] post-train alloc={torch.cuda.memory_allocated()/1e9:.2f}GB reserved={torch.cuda.memory_reserved()/1e9:.2f}GB", flush=True)
+        print(
+            f"[MEM] post-train alloc={torch.cuda.memory_allocated()/1e9:.2f}GB "
+            f"reserved={torch.cuda.memory_reserved()/1e9:.2f}GB",
+            flush=True,
+        )
 
     t_c = _time.perf_counter()
     print("[STAGE] collect_all(calib512)...", end=" ", flush=True)
@@ -63,33 +79,45 @@ def main():
     Pv5, Mv5 = m.collect_all(val512)
     print(f"{_time.perf_counter()-t_c:.1f}s", flush=True)
 
-    base = list(range(10))
-    hier = list(range(16, 30))
-    all_cols = list(range(len(EXPERT_NAMES)))
+    # Core base experts: non-parametric flow and bigram MKN hierarchy
+    base_core = [
+        EXPERT_IDX[n]
+        for n in ("uni", "flow", "p_cont", "bi_kn")
+    ]
+    flow_doc = [EXPERT_IDX["flow_soft_0.12"], EXPERT_IDX["doc_uni"]]
+    tok_att = [EXPERT_IDX["tok_flow_0.035"], EXPERT_IDX["tok_rec"]]
+    arc_seq = [EXPERT_IDX["arc_seq"]]
+    all_cols = list(range(len(EXPERT_NAMES)))  # adds arc_class, arc_skip
+
+    ag1_base = [META_IDX["agree_1_base"]]
+    ag_all = list(DEFAULT_AGREE_COLS)
 
     ablation_specs = {
-        "1_backbone_only":       dict(cols=base),
-        "2_+flow_soft_0.12":     dict(cols=base + [10]),
-        "3_+dual_flow(base)":    dict(cols=base + [10, 12]),
-        "4_+dmh32 (quant)":      dict(cols=base + [10, 12, 14]),
-        "5_+dmh32 (ag3_em)":     dict(cols=base + [10, 12, 14], agree_meta_cols=[6]),
-        "6_full (ctx+dmh64bi)":  dict(cols=base + [10, 11, 12, 13, 14, 15], agree_meta_cols=[4, 5, 6]),
-        "7_full+hier_ng":        dict(cols=base + [10, 11, 12, 13, 14, 15] + hier, agree_meta_cols=[4, 5, 6]),
-        "8_full+mkn+toks":       dict(cols=all_cols, agree_meta_cols=[4, 5, 6]),
+        "1_base_ng+flow":       dict(cols=base_core, agree_meta_cols=[]),
+        "2_+flow_soft_doc":     dict(cols=base_core + flow_doc, agree_meta_cols=[]),
+        "3_+tok_attention":     dict(cols=base_core + flow_doc + tok_att, agree_meta_cols=[]),
+        "4_+dmh32 (quant)":     dict(cols=base_core + flow_doc + tok_att + [EXPERT_IDX["dmh32"]], agree_meta_cols=[]),
+        "5_+dmh32 (ag1_base)":  dict(cols=base_core + flow_doc + tok_att + [EXPERT_IDX["dmh32"]], agree_meta_cols=ag1_base),
+        "6_+dmh64_bi":          dict(cols=base_core + flow_doc + tok_att + [EXPERT_IDX["dmh32"], EXPERT_IDX["dmh64_bi"]], agree_meta_cols=ag_all),
+        "7_+arc_seq":           dict(cols=base_core + flow_doc + tok_att + [EXPERT_IDX["dmh32"], EXPERT_IDX["dmh64_bi"]] + arc_seq, agree_meta_cols=ag_all),
+        "8_full_pruned":        dict(cols=all_cols, agree_meta_cols=ag_all),
     }
 
     print("\n[1] T=512 COMPONENT ABLATION: OPENWEBTEXT CE")
-    print(f"{'Variant':<22} | {'val_ce':>7} | {'16..63':>7} | {'64..255':>7} | {'256..511':>8} | {'gen@511':>7}")
-    print("-" * 74)
+    print(f"{'Variant':<24} | {'val_ce':>7} | {'16..63':>7} | {'64..255':>7} | {'256..511':>8} | {'gen@511':>7}")
+    print("-" * 76)
     fits5 = {}
     for nm, kw in ablation_specs.items():
         r = fit_regime_em(Pc5, Mc5, Pv5, Mv5, **kw)
         fits5[nm] = r
-        print(f"{nm:<22} | {r['val_ce']:7.4f} | {r['b_16_63']:7.4f} | {r['b_64_255']:7.4f} | {r['b_256_511']:8.4f} | {r['gen']:7.4f}")
+        print(f"{nm:<24} | {r['val_ce']:7.4f} | {r['b_16_63']:7.4f} | {r['b_64_255']:7.4f} | {r['b_256_511']:8.4f} | {r['gen']:7.4f}")
 
-    r_mpoe = fit_mpoe(m, calib512, val512, fits5["8_full+mkn+toks"], Pc_calib=Pc5)
+    r_mpoe = fit_mpoe(m, calib512, val512, fits5["8_full_pruned"], Pc_calib=Pc5)
     fits5["9_+mpoe"] = r_mpoe
-    print(f"{'9_+mpoe':<22} | {r_mpoe['val_ce']:7.4f} | {r_mpoe['b_16_63']:7.4f} | {r_mpoe['b_64_255']:7.4f} | {r_mpoe['b_256_511']:8.4f} | {r_mpoe['gen']:7.4f}")
+    print(
+        f"{'9_+mpoe':<24} | {r_mpoe['val_ce']:7.4f} | {r_mpoe['b_16_63']:7.4f} | "
+        f"{r_mpoe['b_64_255']:7.4f} | {r_mpoe['b_256_511']:8.4f} | {r_mpoe['gen']:7.4f}"
+    )
 
     utils.seed_all(cfg.seed + 701); n_1t = evaluate_real_niah(m, rows512, fits5, 0.10, contextual=False, overwrite=False, rare_only=False)
     utils.seed_all(cfg.seed + 702); n_2t = evaluate_real_niah(m, rows512, fits5, 0.10, contextual=True, overwrite=False, rare_only=False)
@@ -97,25 +125,25 @@ def main():
     utils.seed_all(cfg.seed + 704); n_2tr = evaluate_real_niah(m, rows512, fits5, 0.10, contextual=True, overwrite=False, rare_only=True)
 
     print("\n[2] T=512 COMPONENT ABLATION: REAL-TEXT NIAH (Unfiltered 25k..48k & Rare)")
-    print(f"{'Variant':<22} | {'1tok@10%':>8} | {'2tok@10%':>8} | {'2tok_OW (New>Old)':>18} | {'Rare 2tok@10%':>13}")
-    print("-" * 80)
+    print(f"{'Variant':<24} | {'1tok@10%':>8} | {'2tok@10%':>8} | {'2tok_OW (New>Old)':>18} | {'Rare 2tok@10%':>13}")
+    print("-" * 82)
     for nm in fits5:
-        print(f"{nm:<22} | {n_1t[nm][0]:7.1f}% | {n_2t[nm][0]:7.1f}% | {n_ow[nm][0]:6.1f}% ({n_ow[nm][2]:5.1f}%) | {n_2tr[nm][0]:12.1f}%")
+        print(f"{nm:<24} | {n_1t[nm][0]:7.1f}% | {n_2t[nm][0]:7.1f}% | {n_ow[nm][0]:6.1f}% ({n_ow[nm][2]:5.1f}%) | {n_2tr[nm][0]:12.1f}%")
 
     Pc10, Mc10 = m.collect_all(calib1024)
     Pv10, Mv10 = m.collect_all(val1024)
     print("\n[3] ZERO-SHOT LENGTH EXTRAPOLATION (T_train=512 -> T_eval=1024 & 2048)")
-    print(f"{'Variant':<22} | {'1024_ce':>7} | {'256..511':>8} | {'512..1023':>9} | {'T=2048 1tok':>11} | {'T=2048 2tok':>11}")
-    print("-" * 82)
-    extrap_em = ("1_backbone_only", "2_+flow_soft_0.12", "6_full (ctx+dmh64bi)", "7_full+hier_ng", "8_full+mkn+toks")
+    print(f"{'Variant':<24} | {'1024_ce':>7} | {'256..511':>8} | {'512..1023':>9} | {'T=2048 1tok':>11} | {'T=2048 2tok':>11}")
+    print("-" * 84)
+    extrap_em = ("1_base_ng+flow", "2_+flow_soft_doc", "6_+dmh64_bi", "7_+arc_seq", "8_full_pruned")
     fits10 = {nm: fit_regime_em(Pc10, Mc10, Pv10, Mv10, **ablation_specs[nm]) for nm in extrap_em}
-    fits10["9_+mpoe"] = eval_mpoe(m, val1024, fits10["8_full+mkn+toks"], r_mpoe)
+    fits10["9_+mpoe"] = eval_mpoe(m, val1024, fits10["8_full_pruned"], r_mpoe)
 
     utils.seed_all(cfg.seed + 911); e2048_1t = evaluate_real_niah(m, rows2048, fits10, 0.10, contextual=False, rare_only=False)
     utils.seed_all(cfg.seed + 912); e2048_2t = evaluate_real_niah(m, rows2048, fits10, 0.10, contextual=True, rare_only=False)
     for nm in extrap_em + ("9_+mpoe",):
         r = fits10[nm]
-        print(f"{nm:<22} | {r['val_ce']:7.4f} | {r['b_256_511']:8.4f} | {r['b_512p']:9.4f} | {e2048_1t[nm][0]:10.1f}% | {e2048_2t[nm][0]:10.1f}%")
+        print(f"{nm:<24} | {r['val_ce']:7.4f} | {r['b_256_511']:8.4f} | {r['b_512p']:9.4f} | {e2048_1t[nm][0]:10.1f}% | {e2048_2t[nm][0]:10.1f}%")
 
     enc = tiktoken.get_encoding("gpt2")
     filler = " The regional committee reviewed quarterly logistics across several warehouses before publishing its annual operational report on Tuesday morning." * 12
@@ -124,14 +152,14 @@ def main():
     p_open = enc.encode(" she was snatched, drugged and held hostage for six days by a group calling itself Black Death after being lured to a")
 
     fr_best = fits5["9_+mpoe"]
-    print("\n[4] GENERATION & INCREMENTAL BEAM CHECK (9_+mpoe)")
-    print("  [Recall Beam ]:", repr(generate_text(m, fr_best, p_recall, decode, n_tokens=24, mode="beam")))
-    print("  [OW     Beam ]:", repr(generate_text(m, fr_best, p_ow, decode, n_tokens=24, mode="beam")))
-    print("  [Open   Clean]:", repr(generate_text(m, fr_best, p_open, decode, n_tokens=40, mode="clean")))
-    print("  [Open   Beam ]:", repr(generate_text(m, fr_best, p_open, decode, n_tokens=40, mode="beam")))
+    print("\n[4] GENERATION & INCREMENTAL DECODER CHECK (9_+mpoe)")
+    for name, prompt, nt in (("Recall", p_recall, 24), ("OW", p_ow, 24), ("Open", p_open, 40)):
+        for dm in ("clean", "ebm"):
+            txt, st_g = generate_text(m, fr_best, prompt, decode, n_tokens=nt, mode=dm, return_stats=True)
+            print(f"  [{name:<6} {dm:<5} | nll_raw={st_g['nll_raw']:.3f} nll_pen={st_g['nll_pen']:.3f}]: {txt!r}")
 
     p2048 = rows2048[0, :2048].tolist()
-    for dm in ("clean", "beam"):
+    for dm in ("clean", "ebm"):
         utils.seed_all(cfg.seed + 1)
         _ = generate_text(m, fr_best, p2048, decode, n_tokens=2, mode=dm)
         utils.seed_all(cfg.seed + 1)
@@ -140,6 +168,22 @@ def main():
         print(
             f"  [Speed T=2048 {dm:<5}]: {1000.0*dt/16:6.1f} ms/tok ({16/dt:5.1f} tok/s) | "
             f"prefill={1000.0*stats['prefill']:5.1f}ms, decode-only={1000.0*stats['decode']/16:5.1f} ms/tok ({16/stats['decode']:5.1f} tok/s)"
+        )
+
+    print("\n[5] CLEAN VS EBM TEACHER-FORCED LOSSES ON VAL512 (9_+mpoe, k=4, disc=0.50)")
+    ebm_stats = evaluate_ebm_vs_clean(m, val512, fr_best, ebm_k=4, disc=0.50)
+    print(
+        f"{'Slice':<15} | {'clean_ce':>8} | {'ebm_ce':>8} | {'in_k%':>6} | "
+        f"{'k_clean':>7} | {'k_ebm':>7} | {'kt_clean':>8} | {'kt_ebm':>8} | "
+        f"{'acc1_c':>7} | {'acc1_e':>7} | {'flips (E/C win)':>15}"
+    )
+    print("-" * 120)
+    for sl, s in ebm_stats.items():
+        print(
+            f"{sl:<15} | {s['ce_clean']:8.4f} | {s['ce_ebm']:8.4f} | {s['in_topk_pct']:5.1f}% | "
+            f"{s['cond_ce_clean']:7.4f} | {s['cond_ce_ebm']:7.4f} | {s['cond_ce_clean_t']:8.4f} | {s['cond_ce_ebm_t']:8.4f} | "
+            f"{s['acc1_clean_pct']:6.2f}% | {s['acc1_ebm_pct']:6.2f}% | "
+            f"{int(s['flips']):>4} ({int(s['ebm_wins']):>3}/{int(s['clean_wins']):<3})"
         )
 
 
