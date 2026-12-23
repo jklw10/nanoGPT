@@ -1,0 +1,254 @@
+ python -m models.non_bp.ablation --steps 1000
+[SPPMI-CACHE] loaded data/SPPMI/sppmi_best.pt (1_dyadic_inv_d, ? batches)
+[BI-MOMENTS] exact mu_bi & H_bar_bi (50304x1024) in 0.61s | trace=3.900 top1=0.290 eig[-256]=0.0038
+[CHECKPOINT] Loaded NonBP model state from out/nonbp_trained_B64_1000.pt
+[MEM] post-train alloc=3.80GB reserved=3.96GB
+[STAGE] collect_all(calib512)... 22.8s | collect_all(val512)... 26.8s
+
+[1] T=512 COMPONENT ABLATION: OPENWEBTEXT CE
+Variant                  |  val_ce |  16..63 | 64..255 | 256..511 | gen@511
+----------------------------------------------------------------------------
+1_base_ng+flow           |  5.6515 |  5.6135 |  5.6248 |   5.6755 |  5.6992
+2_+flow_soft_doc         |  5.3883 |  5.4636 |  5.3732 |   5.3676 |  5.3946
+3_+tok_attention         |  5.3054 |  5.4565 |  5.3113 |   5.2502 |  5.2297
+4_+dmh32 (quant)         |  5.3036 |  5.4551 |  5.3099 |   5.2480 |  5.2225
+5_+dmh32 (ag1_base)      |  5.2765 |  5.4251 |  5.2847 |   5.2199 |  5.1445
+6_+dmh64_bi              |  5.2716 |  5.4221 |  5.2820 |   5.2131 |  5.1283
+7_+arc_seq               |  5.0644 |  5.1872 |  5.0636 |   5.0229 |  4.9712
+8_full_pruned            |  4.8451 |  4.9482 |  4.8391 |   4.8115 |  4.7557
+  [MPOE-FIT] eps_fls=0.719 | mean w: em=0.9619 fls=0.0416 tok_rec=0.0071 all_cones=0.0158
+9_+mpoe                  |  4.8388 |  4.9446 |  4.8333 |   4.8040 |  4.7435
+
+[2] T=512 COMPONENT ABLATION: REAL-TEXT NIAH (Unfiltered 25k..48k & Rare)
+Variant                  | 1tok@10% | 2tok@10% |  2tok_OW (New>Old) | Rare 2tok@10%
+----------------------------------------------------------------------------------
+1_base_ng+flow           |     0.0% |     0.0% |    0.0% ( 41.7%) |          0.0%
+2_+flow_soft_doc         |     0.0% |     0.0% |    0.0% ( 37.5%) |          0.0%
+3_+tok_attention         |    50.0% |    79.2% |   12.5% ( 91.7%) |         62.5%
+4_+dmh32 (quant)         |    54.2% |    79.2% |   25.0% (100.0%) |         62.5%
+5_+dmh32 (ag1_base)      |    95.8% |    25.0% |   12.5% (100.0%) |         37.5%
+6_+dmh64_bi              |    95.8% |   100.0% |  100.0% (100.0%) |        100.0%
+7_+arc_seq               |    95.8% |   100.0% |  100.0% (100.0%) |        100.0%
+8_full_pruned            |    95.8% |   100.0% |  100.0% (100.0%) |        100.0%
+9_+mpoe                  |    95.8% |   100.0% |  100.0% (100.0%) |        100.0%
+
+[3] ZERO-SHOT LENGTH EXTRAPOLATION (T_train=512 -> T_eval=1024 & 2048)
+Variant                  | 1024_ce | 256..511 | 512..1023 | T=2048 1tok | T=2048 2tok
+------------------------------------------------------------------------------------
+1_base_ng+flow           |  5.7214 |   5.7405 |    5.7523 |        0.0% |        0.0%
+2_+flow_soft_doc         |  5.4326 |   5.4392 |    5.4236 |        0.0% |        0.0%
+6_+dmh64_bi              |  5.2565 |   5.2800 |    5.1942 |      100.0% |      100.0%
+7_+arc_seq               |  5.0448 |   5.0671 |    4.9954 |      100.0% |      100.0%
+8_full_pruned            |  4.8324 |   4.8555 |    4.7931 |      100.0% |      100.0%
+9_+mpoe                  |  4.8280 |   4.8503 |    4.7882 |      100.0% |      100.0%
+
+[4] GENERATION & INCREMENTAL DECODER CHECK (9_+mpoe)
+  [Recall clean | nll_raw=0.621 nll_pen=0.605]: ' ledger inside Vault 47B. The regional committee reviewed quarterly logistics across several warehouses before publishing its annual operational report on Tuesday morning'
+  [Recall ebm   | nll_raw=0.621 nll_pen=0.605]: ' ledger inside Vault 47B. The regional committee reviewed quarterly logistics across several warehouses before publishing its annual operational report on Tuesday morning'
+  [OW     clean | nll_raw=0.741 nll_pen=0.755]: ' crown inside Vault 92K. The regional committee reviewed quarterly logistics across several warehouses before publishing its annual report on Tuesday morning.'
+  [OW     ebm   | nll_raw=0.741 nll_pen=0.755]: ' crown inside Vault 92K. The regional committee reviewed quarterly logistics across several warehouses before publishing its annual report on Tuesday morning.'
+  [Open   clean | nll_raw=2.389 nll_pen=2.405]: ' number of people who are now trying to go back to the city.\n\nHe said the police said the FBI said the former CIA Director James Comey said the government has been sentenced to two years.'
+  [Open   ebm   | nll_raw=1.641 nll_pen=1.666]: ' group calling itself Black Death after being forced to a group of people who are snatched, and held hostage for the first time in the last two years.\n\nThe last two weeks ago, the company'
+  [Speed T=2048 clean]:  121.5 ms/tok (  8.2 tok/s) | prefill=1200.5ms, decode-only= 46.5 ms/tok ( 21.5 tok/s)
+  [Speed T=2048 ebm  ]:  185.7 ms/tok (  5.4 tok/s) | prefill=1216.8ms, decode-only=109.7 ms/tok (  9.1 tok/s)
+
+dedupe 2:
+python -m models.non_bp.ablation --steps 1000 --retrain
+[SPPMI-CACHE] loaded data/SPPMI/sppmi_best.pt (1_dyadic_inv_d, ? batches)
+[nonbp_B64_1000] step 100/1000 | steady=24.04ms/step | ETA 0m 22s
+[nonbp_B64_1000] 1000 steps (64x512 = 32.77M toks) in 26.5s (compile+init=3.0s, steady=23.67ms/step, 1.38M tok/s) | K_flow=370
+[STAGE] Fitting Option 1 spherical arc centroids...
+[BI-MOMENTS] exact mu_bi & H_bar_bi (50304x1024) in 0.50s | trace=3.900 top1=0.290 eig[-256]=0.0038
+[STAGE 0] Fitting Res_NL_rich (d_nl=2048, every step): 1000 steps (stride=2)...
+W1220 14:22:56.508000 31512 .venv\Lib\site-packages\torch\_inductor\utils.py:1679] [2/0] Not enough SMs to use max_autotune_gemm mode
+  [NL_rich 100/1000] 19.7s (197.2 ms/step) | ETA 2m 57s
+  [NL_rich 200/1000] 25.3s (126.5 ms/step) | ETA 1m 41s
+  [NL_rich 300/1000] 30.9s (103.0 ms/step) | ETA 1m 12s
+  [NL_rich 400/1000] 36.5s (91.2 ms/step) | ETA 0m 55s
+  [NL_rich 500/1000] 42.1s (84.1 ms/step) | ETA 0m 42s
+  [NL_rich 600/1000] 47.7s (79.4 ms/step) | ETA 0m 32s
+  [NL_rich 700/1000] 53.2s (76.0 ms/step) | ETA 0m 23s
+  [NL_rich 800/1000] 58.8s (73.5 ms/step) | ETA 0m 15s
+  [NL_rich 900/1000] 64.2s (71.3 ms/step) | ETA 0m 07s
+  [NL_rich 1000/1000] 69.8s (69.8 ms/step)
+  Res_NL_rich observed in 69.8s; solving...
+[STAGE 1] Streaming fit pass: 1000 steps (stride=2, cov_every=1)...
+  [FIT 100/1000] 32.2s (322.48 ms/step) | ETA 4m 50s
+  [FIT 200/1000] 61.3s (306.25 ms/step) | ETA 4m 05s
+  [FIT 300/1000] 91.0s (303.34 ms/step) | ETA 3m 32s
+  [FIT 400/1000] 120.3s (300.85 ms/step) | ETA 3m 01s
+  [FIT 500/1000] 149.3s (298.58 ms/step) | ETA 2m 29s
+  [FIT 600/1000] 178.4s (297.34 ms/step) | ETA 1m 59s
+  [FIT 700/1000] 208.1s (297.22 ms/step) | ETA 1m 29s
+  [FIT 800/1000] 237.5s (296.90 ms/step) | ETA 0m 59s
+  [FIT 900/1000] 266.6s (296.18 ms/step) | ETA 0m 30s
+  [FIT 1000/1000] 295.3s (295.33 ms/step)
+  [Cone_End_NL       ] oas_x=0.0010 u_reg=10.00 a=0.625 | calib_sub CE: 6.5319 (2.62MB, V-free)
+  [ArcKvarsPos       ] K=1494 kap=12.0 a=1.041 | calib_sub CE: 6.0695 (3.06MB, V-free)
+  [ArcKvarsTan       ] d_tan=256 d_out=128 ridge=(0.005, 0.25) a=[lin=0.989, tan=0.110] | calib_sub CE: 5.9412 (102.26MB, V-free)
+  [Cone_End          ] w=[nl=0.028, tan=0.982] | calib_sub CE: 5.9409 (106.41MB, V-free)
+  [Cone_Seq_NL       ] oas_x=0.0010 u_reg=10.00 a=0.731 | calib_sub CE: 6.1354 (6.06MB, V-free)
+  [ArcKvarsPos       ] K=767 kap=12.3 a=1.141 | calib_sub CE: 6.0545 (1.57MB, V-free)
+  [ArcKvarsTan       ] d_tan=656 d_out=128 ridge=(0.02, 0.5) a=[lin=0.946, tan=0.173] | calib_sub CE: 5.5894 (131.91MB, V-free)
+  [Cone_Seq          ] w=[nl=0.147, tan=0.900] | calib_sub CE: 5.5795 (140.38MB, V-free)
+  [Cone_Class_NL     ] oas_x=0.0010 u_reg=10.00 a=0.707 | calib_sub CE: 6.1881 (4.23MB, V-free)
+  [ArcKvarsPos       ] K=384 kap=13.7 a=1.144 | calib_sub CE: 6.1662 (0.79MB, V-free)
+  [ArcKvarsTan       ] d_tan=400 d_out=128 ridge=(0.005, 0.25) a=[lin=0.960, tan=0.167] | calib_sub CE: 5.7599 (40.94MB, V-free)
+  [Cone_Class        ] w=[nl=0.190, tan=0.863] | calib_sub CE: 5.7452 (45.78MB, V-free)
+  [Cone_Skip_NL      ] oas_x=0.0010 u_reg=10.00 a=0.725 | calib_sub CE: 6.1837 (4.75MB, V-free)
+  [ArcKvarsPos       ] K=499 kap=13.4 a=1.148 | calib_sub CE: 6.1458 (1.02MB, V-free)
+  [ArcKvarsTan       ] d_tan=400 d_out=128 ridge=(0.001, 0.08) a=[lin=0.958, tan=0.173] | calib_sub CE: 5.7420 (53.04MB, V-free)
+  [Cone_Skip         ] w=[nl=0.173, tan=0.875] | calib_sub CE: 5.7290 (58.85MB, V-free)
+  [AllCones          ] w=[end=0.195, seq=0.852, class=0.000, skip=0.000] | calib_sub CE: 5.5668 (V-free)
+  Flushed Option 1 MKN tables in 0.2s
+[STAGE] Solving ArcResidualPoESuite on calibration set...
+[CHECKPOINT] Saved NonBP model state to out/nonbp_trained_B64_1000.pt (1977.5 MB)
+[MEM] post-train alloc=3.86GB reserved=6.53GB
+[STAGE] collect_all(calib512)... 24.2s | collect_all(val512)... 28.8s
+
+[1] T=512 COMPONENT ABLATION: OPENWEBTEXT CE
+Variant                  |  val_ce |  16..63 | 64..255 | 256..511 | gen@511
+----------------------------------------------------------------------------
+1_base_ng+flow           |  5.6516 |  5.6133 |  5.6253 |   5.6755 |  5.7029
+2_+flow_soft_doc         |  5.3886 |  5.4632 |  5.3736 |   5.3681 |  5.4009
+3_+tok_attention         |  5.3059 |  5.4561 |  5.3116 |   5.2510 |  5.2347
+4_+dmh32 (quant)         |  5.3041 |  5.4546 |  5.3103 |   5.2488 |  5.2283
+5_+dmh32 (ag1_base)      |  5.2769 |  5.4245 |  5.2850 |   5.2206 |  5.1520
+6_+dmh64_bi              |  5.2719 |  5.4216 |  5.2819 |   5.2138 |  5.1363
+7_+arc_seq               |  5.0652 |  5.1845 |  5.0648 |   5.0237 |  4.9680
+8_full_pruned            |  4.8473 |  4.9505 |  4.8412 |   4.8133 |  4.7682
+  [MPOE-FIT] eps_fls=0.719 | mean w: em=0.9588 fls=0.0416 tok_rec=0.0100 all_cones=0.0137
+9_+mpoe                  |  4.8411 |  4.9467 |  4.8358 |   4.8057 |  4.7527
+
+[2] T=512 COMPONENT ABLATION: REAL-TEXT NIAH (Unfiltered 25k..48k & Rare)
+Variant                  | 1tok@10% | 2tok@10% |  2tok_OW (New>Old) | Rare 2tok@10%
+----------------------------------------------------------------------------------
+1_base_ng+flow           |     0.0% |     0.0% |    0.0% ( 50.0%) |          0.0%
+2_+flow_soft_doc         |     0.0% |     0.0% |    0.0% ( 37.5%) |          0.0%
+3_+tok_attention         |    37.5% |    79.2% |   16.7% ( 91.7%) |         62.5%
+4_+dmh32 (quant)         |    41.7% |    79.2% |   20.8% (100.0%) |         54.2%
+5_+dmh32 (ag1_base)      |    95.8% |    20.8% |   12.5% (100.0%) |         29.2%
+6_+dmh64_bi              |    95.8% |   100.0% |  100.0% (100.0%) |        100.0%
+7_+arc_seq               |    95.8% |   100.0% |  100.0% (100.0%) |        100.0%
+8_full_pruned            |    95.8% |   100.0% |  100.0% (100.0%) |        100.0%
+9_+mpoe                  |    95.8% |   100.0% |  100.0% (100.0%) |        100.0%
+
+[3] ZERO-SHOT LENGTH EXTRAPOLATION (T_train=512 -> T_eval=1024 & 2048)
+Variant                  | 1024_ce | 256..511 | 512..1023 | T=2048 1tok | T=2048 2tok
+------------------------------------------------------------------------------------
+1_base_ng+flow           |  5.7215 |   5.7400 |    5.7525 |        0.0% |        0.0%
+2_+flow_soft_doc         |  5.4330 |   5.4387 |    5.4249 |        0.0% |        0.0%
+6_+dmh64_bi              |  5.2567 |   5.2795 |    5.1948 |      100.0% |      100.0%
+7_+arc_seq               |  5.0437 |   5.0657 |    4.9940 |      100.0% |      100.0%
+8_full_pruned            |  4.8331 |   4.8578 |    4.7918 |      100.0% |      100.0%
+9_+mpoe                  |  4.8286 |   4.8522 |    4.7869 |      100.0% |      100.0%
+
+[4] GENERATION & INCREMENTAL DECODER CHECK (9_+mpoe)
+  [Recall clean | nll_raw=0.625 nll_pen=0.609]: ' ledger inside Vault 47B. The regional committee reviewed quarterly logistics across several warehouses before publishing its annual operational report on Tuesday morning'
+  [Recall ebm   | nll_raw=0.625 nll_pen=0.609]: ' ledger inside Vault 47B. The regional committee reviewed quarterly logistics across several warehouses before publishing its annual operational report on Tuesday morning'
+  [OW     clean | nll_raw=0.981 nll_pen=0.981]: ' crown inside Vault 92K. The regional committee reviewed quarterly logistics across several warehouses before publishing its annual meeting with the U.'
+  [OW     ebm   | nll_raw=0.725 nll_pen=0.740]: ' crown inside Vault 92K. The regional committee reviewed quarterly logistics across several warehouses before publishing its annual report on Tuesday morning.'
+  [Open   clean | nll_raw=2.468 nll_pen=2.482]: ' number of people who are now on the group calling itself Black Death after being threatened to kill the police officers in the city,’s best friend.\n\nThe city, is that the government'
+  [Open   ebm   | nll_raw=1.614 nll_pen=1.637]: ' group calling itself Black Death after being shot by a group of people who are snatched, and held hostage for the first time in the first place.\n\nThe first thing you want to be able to'
+  [Speed T=2048 clean]:  128.7 ms/tok (  7.8 tok/s) | prefill=1280.9ms, decode-only= 48.6 ms/tok ( 20.6 tok/s)
+  [Speed T=2048 ebm  ]:  170.4 ms/tok (  5.9 tok/s) | prefill=1211.1ms, decode-only= 94.7 ms/tok ( 10.6 tok/s)
+
+dedupe 3:
+python -m models.non_bp.ablation --steps 1000 --retrain
+[SPPMI-CACHE] loaded data/SPPMI/sppmi_best.pt (1_dyadic_inv_d, ? batches)
+[nonbp_B64_1000] step 100/1000 | steady=9.04ms/step | ETA 0m 08s
+[nonbp_B64_1000] 1000 steps (64x512 = 32.77M toks) in 11.0s (compile+init=2.3s, steady=8.73ms/step, 3.75M tok/s) | K_flow=370
+[STAGE] Fitting Option 1 spherical arc centroids...
+[BI-MOMENTS] exact mu_bi & H_bar_bi (50304x1024) in 0.59s | trace=3.900 top1=0.290 eig[-256]=0.0038
+[STAGE 0] Fitting Res_NL_rich (d_nl=2048, every step): 1000 steps (stride=2)...
+  [NL_rich 100/1000] 6.0s (60.4 ms/step) | ETA 0m 54s
+  [NL_rich 200/1000] 11.6s (58.2 ms/step) | ETA 0m 47s
+  [NL_rich 300/1000] 17.0s (56.7 ms/step) | ETA 0m 40s
+  [NL_rich 400/1000] 22.7s (56.8 ms/step) | ETA 0m 34s
+  [NL_rich 500/1000] 28.3s (56.7 ms/step) | ETA 0m 28s
+  [NL_rich 600/1000] 34.1s (56.8 ms/step) | ETA 0m 23s
+  [NL_rich 700/1000] 39.7s (56.7 ms/step) | ETA 0m 17s
+  [NL_rich 800/1000] 45.3s (56.6 ms/step) | ETA 0m 11s
+  [NL_rich 900/1000] 50.9s (56.5 ms/step) | ETA 0m 06s
+  [NL_rich 1000/1000] 56.4s (56.4 ms/step)
+  Res_NL_rich observed in 56.4s; solving...
+[STAGE 1] Streaming fit pass: 1000 steps (stride=2, cov_every=1)...
+  [FIT 100/1000] 32.6s (326.12 ms/step) | ETA 4m 54s
+  [FIT 200/1000] 60.5s (302.35 ms/step) | ETA 4m 02s
+  [FIT 300/1000] 87.0s (289.85 ms/step) | ETA 3m 23s
+  [FIT 400/1000] 113.5s (283.63 ms/step) | ETA 2m 50s
+  [FIT 500/1000] 139.6s (279.24 ms/step) | ETA 2m 20s
+  [FIT 600/1000] 165.9s (276.57 ms/step) | ETA 1m 51s
+  [FIT 700/1000] 192.3s (274.72 ms/step) | ETA 1m 22s
+  [FIT 800/1000] 219.6s (274.47 ms/step) | ETA 0m 55s
+  [FIT 900/1000] 247.7s (275.24 ms/step) | ETA 0m 28s
+  [FIT 1000/1000] 275.1s (275.07 ms/step)
+  [Cone_End_NL       ] oas_x=0.0010 u_reg=10.00 a=0.625 | calib_sub CE: 6.5319 (2.62MB, V-free)
+  [ArcKvarsPos       ] K=1494 kap=12.0 a=1.042 | calib_sub CE: 6.0694 (3.06MB, V-free)
+  [ArcKvarsTan       ] d_tan=256 d_out=128 ridge=(0.005, 0.25) a=[lin=0.989, tan=0.110] | calib_sub CE: 5.9408 (102.26MB, V-free)
+  [Cone_End          ] w=[nl=0.028, tan=0.982] | calib_sub CE: 5.9405 (106.41MB, V-free)
+  [Cone_Seq_NL       ] oas_x=0.0010 u_reg=10.00 a=0.731 | calib_sub CE: 6.1354 (6.06MB, V-free)
+  [ArcKvarsPos       ] K=765 kap=12.3 a=1.136 | calib_sub CE: 6.0571 (1.57MB, V-free)
+  [ArcKvarsTan       ] d_tan=656 d_out=128 ridge=(0.005, 0.25) a=[lin=0.944, tan=0.169] | calib_sub CE: 5.5876 (131.57MB, V-free)
+  [Cone_Seq          ] w=[nl=0.147, tan=0.900] | calib_sub CE: 5.5777 (140.03MB, V-free)
+  [Cone_Class_NL     ] oas_x=0.0010 u_reg=10.00 a=0.707 | calib_sub CE: 6.1881 (4.23MB, V-free)
+  [ArcKvarsPos       ] K=383 kap=13.1 a=1.149 | calib_sub CE: 6.1549 (0.78MB, V-free)
+  [ArcKvarsTan       ] d_tan=400 d_out=128 ridge=(0.02, 0.5) a=[lin=0.959, tan=0.176] | calib_sub CE: 5.7581 (40.83MB, V-free)
+  [Cone_Class        ] w=[nl=0.184, tan=0.867] | calib_sub CE: 5.7437 (45.67MB, V-free)
+  [Cone_Skip_NL      ] oas_x=0.0010 u_reg=10.00 a=0.725 | calib_sub CE: 6.1837 (4.75MB, V-free)
+  [ArcKvarsPos       ] K=507 kap=13.5 a=1.150 | calib_sub CE: 6.1461 (1.04MB, V-free)
+  [ArcKvarsTan       ] d_tan=400 d_out=128 ridge=(0.005, 0.25) a=[lin=0.963, tan=0.172] | calib_sub CE: 5.7482 (53.89MB, V-free)
+  [Cone_Skip         ] w=[nl=0.172, tan=0.875] | calib_sub CE: 5.7355 (59.71MB, V-free)
+  [AllCones          ] w=[end=0.176, seq=0.848, class=0.000, skip=0.000] | calib_sub CE: 5.5676 (V-free)
+  Flushed Option 1 MKN tables in 0.2s
+[STAGE] Solving ArcResidualPoESuite on calibration set...
+[CHECKPOINT] Saved NonBP model state to out/nonbp_trained_B64_1000.pt (1977.4 MB)
+[MEM] post-train alloc=3.86GB reserved=5.97GB
+[STAGE] collect_all(calib512)... 22.4s | collect_all(val512)... 26.8s
+
+[1] T=512 COMPONENT ABLATION: OPENWEBTEXT CE
+Variant                  |  val_ce |  16..63 | 64..255 | 256..511 | gen@511
+----------------------------------------------------------------------------
+1_base_ng+flow           |  5.6500 |  5.6129 |  5.6242 |   5.6735 |  5.7032
+2_+flow_soft_doc         |  5.3878 |  5.4629 |  5.3734 |   5.3667 |  5.4009
+3_+tok_attention         |  5.3050 |  5.4559 |  5.3113 |   5.2497 |  5.2324
+4_+dmh32 (quant)         |  5.3032 |  5.4544 |  5.3100 |   5.2475 |  5.2261
+5_+dmh32 (ag1_base)      |  5.2760 |  5.4236 |  5.2848 |   5.2192 |  5.1475
+6_+dmh64_bi              |  5.2712 |  5.4208 |  5.2820 |   5.2125 |  5.1300
+7_+arc_seq               |  5.0634 |  5.1828 |  5.0648 |   5.0208 |  4.9668
+8_full_pruned            |  4.8513 |  4.9532 |  4.8453 |   4.8174 |  4.7832
+  [MPOE-FIT] eps_fls=0.719 | mean w: em=0.9649 fls=0.0380 tok_rec=0.0068 all_cones=0.0155
+9_+mpoe                  |  4.8452 |  4.9497 |  4.8400 |   4.8101 |  4.7720
+
+[2] T=512 COMPONENT ABLATION: REAL-TEXT NIAH (Unfiltered 25k..48k & Rare)
+Variant                  | 1tok@10% | 2tok@10% |  2tok_OW (New>Old) | Rare 2tok@10%
+----------------------------------------------------------------------------------
+1_base_ng+flow           |     0.0% |     0.0% |    0.0% ( 50.0%) |          0.0%
+2_+flow_soft_doc         |     0.0% |     0.0% |    0.0% ( 37.5%) |          0.0%
+3_+tok_attention         |    45.8% |    83.3% |   16.7% ( 91.7%) |         62.5%
+4_+dmh32 (quant)         |    54.2% |    79.2% |   29.2% (100.0%) |         62.5%
+5_+dmh32 (ag1_base)      |    95.8% |    29.2% |   12.5% (100.0%) |         37.5%
+6_+dmh64_bi              |    95.8% |   100.0% |  100.0% (100.0%) |        100.0%
+7_+arc_seq               |    95.8% |   100.0% |  100.0% (100.0%) |        100.0%
+8_full_pruned            |    95.8% |   100.0% |  100.0% (100.0%) |        100.0%
+9_+mpoe                  |    95.8% |   100.0% |  100.0% (100.0%) |        100.0%
+
+[3] ZERO-SHOT LENGTH EXTRAPOLATION (T_train=512 -> T_eval=1024 & 2048)
+Variant                  | 1024_ce | 256..511 | 512..1023 | T=2048 1tok | T=2048 2tok
+------------------------------------------------------------------------------------
+1_base_ng+flow           |  5.7202 |   5.7394 |    5.7506 |        0.0% |        0.0%
+2_+flow_soft_doc         |  5.4328 |   5.4388 |    5.4238 |        0.0% |        0.0%
+6_+dmh64_bi              |  5.2566 |   5.2800 |    5.1942 |      100.0% |      100.0%
+7_+arc_seq               |  5.0426 |   5.0644 |    4.9922 |      100.0% |      100.0%
+8_full_pruned            |  4.8360 |   4.8600 |    4.7964 |      100.0% |      100.0%
+9_+mpoe                  |  4.8318 |   4.8549 |    4.7918 |      100.0% |      100.0%
+
+[4] GENERATION & INCREMENTAL DECODER CHECK (9_+mpoe)
+  [Recall clean | nll_raw=0.661 nll_pen=0.644]: ' ledger inside Vault 47B. The regional committee reviewed quarterly logistics across several warehouses before publishing its annual operational report on Tuesday morning'
+  [Recall ebm   | nll_raw=0.661 nll_pen=0.644]: ' ledger inside Vault 47B. The regional committee reviewed quarterly logistics across several warehouses before publishing its annual operational report on Tuesday morning'
+  [OW     clean | nll_raw=1.108 nll_pen=1.147]: ' crown inside Vault 92K. The regional committee reviewed quarterly logistics across several warehouses before publishing its annual meeting in the UK.'
+  [OW     ebm   | nll_raw=0.724 nll_pen=0.733]: ' crown inside Vault 92K. The regional committee reviewed quarterly logistics across several warehouses before publishing its annual report on Tuesday morning.'
+  [Open   clean | nll_raw=2.153 nll_pen=2.123]: ' number of people who are now on the group calling itself Black Death after being investigated for a crime.\n\nThe two years ago in the U.S. government has been sentenced to death penalty.'
+  [Open   ebm   | nll_raw=1.746 nll_pen=1.740]: ' group calling itself Black Death after being shot in the first place.\n\nThe first place,” said Paul Ryan said. "I\'m not sure what he\'s going to be a group calling'
+  [Speed T=2048 clean]:  126.4 ms/tok (  7.9 tok/s) | prefill=1229.8ms, decode-only= 49.5 ms/tok ( 20.2 tok/s)
+  [Speed T=2048 ebm  ]:  168.6 ms/tok (  5.9 tok/s) | prefill=1193.3ms, decode-only= 94.0 ms/tok ( 10.6 tok/s)
